@@ -127,6 +127,10 @@
           return;
         }
         if (envelope.type === 'stage.reload') {
+          if (window.__morphstageReloading) {
+            return;
+          }
+          window.__morphstageReloading = true;
           appendLog(`收到 stage.reload (#${envelope.payload?.reloadCount ?? '?'})，执行热重载...`);
           try {
             sessionStorage.setItem(RELOAD_STAMP_KEY, String(Date.now()));

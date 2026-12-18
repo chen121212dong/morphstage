@@ -267,8 +267,16 @@ class RootfsManager(
                 val name = cString(header, 0, 100)
                 val prefix = cString(header, 345, 155)
                 val fullName = if (prefix.isEmpty()) name else "$prefix/$name"
+                val mode = parseOctal(header, 100, 8)
                 val size = parseOctal(header, 124, 12)
                 val typeFlag = header[156].toInt().toChar()
+
+                // Skip PAX extended metadata headers ('x', 'g') and GNU long metadata ('L', 'K')
+                if (typeFlag == 'x' || typeFlag == 'g' || typeFlag == 'L' || typeFlag == 'K') {
+                    skipFully(stream, size + ((512 - (size % 512)) % 512))
+                    continue
+                }
+
                 checkForbiddenPath(fullName)
                 val target = safeTarget(dest, fullName)
                 val isDirectory = typeFlag == '5' || fullName.endsWith("/")
@@ -278,7 +286,12 @@ class RootfsManager(
                 } else if (typeFlag == '2') {
                     val link = cString(header, 157, 100)
                     target.parentFile?.mkdirs()
-                    runCatching { java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath()) }
+                    runCatching { java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath()) }.getOrNull()
+                } else if (typeFlag == '1') {
+                    val linkName = cString(header, 157, 100)
+                    val linkTarget = safeTarget(dest, linkName)
+                    target.parentFile?.mkdirs()
+                    runCatching { java.nio.file.Files.createLink(target.toPath(), linkTarget.toPath()) }.getOrNull()
                 } else if (typeFlag == '0' || typeFlag == '\u0000') {
                     target.parentFile?.mkdirs()
                     target.outputStream().buffered().use { out ->
@@ -292,16 +305,25 @@ class RootfsManager(
                             remaining -= n
                         }
                     }
+                    if ((mode and 0b001_001_001L) != 0L) {
+                        target.setExecutable(true, false)
+                    }
                 }
                 // Skip padding to 512-byte boundary.
-                val pad = ((512 - (size % 512)) % 512).toInt()
-                var skipped = 0L
-                while (skipped < pad) {
-                    val n = stream.skip(pad - skipped)
-                    if (n <= 0) {
-                        if (stream.read() < 0) break else skipped++
-                    } else skipped += n
-                }
+                val pad = (512 - (size % 512)) % 512
+                skipFully(stream, pad)
+            }
+        }
+    }
+
+    private fun skipFully(stream: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped <= 0L) {
+                if (stream.read() < 0) break else remaining--
+            } else {
+                remaining -= skipped
             }
         }
     }

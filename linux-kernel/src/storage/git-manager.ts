@@ -254,14 +254,18 @@ export class WorkspaceGitManager {
   }
 
   private runGit(args: string[]): string {
-    return execFileSync('git', args, {
-      cwd: this.partitions.paths.workspace,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: '0',
-      },
-    });
+    return execFileSync(
+      'git',
+      ['-c', `safe.directory=${this.partitions.paths.workspace}`, ...args],
+      {
+        cwd: this.partitions.paths.workspace,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      }
+    );
   }
 }

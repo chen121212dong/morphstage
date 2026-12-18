@@ -177,7 +177,8 @@ class WorkspaceGitManager(
 
     fun runGit(args: List<String>): GitCommandResult {
         return try {
-            val process = ProcessBuilder(listOf(gitBinary) + args)
+            val command = listOf(gitBinary, "-c", "safe.directory=${workspace.absolutePath}") + args
+            val process = ProcessBuilder(command)
                 .directory(workspace)
                 .redirectErrorStream(false)
                 .apply { environment()["GIT_TERMINAL_PROMPT"] = "0" }

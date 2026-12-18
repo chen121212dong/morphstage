@@ -15,6 +15,7 @@ import io.github.morphstage.app.runtime.KernelClient
 import io.github.morphstage.app.runtime.StartupMetricsTracker
 import io.github.morphstage.app.runtime.StartupPhase
 import java.io.ByteArrayInputStream
+import java.util.concurrent.Executors
 
 /**
  * Full-screen local main stage WebView.
@@ -39,10 +40,13 @@ class MainStageWebView(
     private var hotReloadStartedAtMs: Long = 0L
     private var reloadCount: Int = 0
     private var attachedKernel: KernelClient? = null
+    private val sessionExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "morphstage-stage-session").apply { isDaemon = true }
+    }
     private val kernelEventListener: (io.github.morphstage.app.runtime.KernelEvent) -> Unit = { event ->
         if (event.type == "stage.reload") {
-            // Kernel events arrive on OkHttp's WS thread; WebView must be touched on the UI thread.
-            post { reloadStage("kernel-event") }
+            // Runs session refresh on background executor, then posts WebView reload onto UI thread.
+            reloadStage("kernel-event")
         }
     }
 
@@ -103,40 +107,61 @@ class MainStageWebView(
 
     fun bridge(): MorphStageBridge = bridge
 
-    /** Loads the local stage using the kernel-minted stage session cookie. */
+    /**
+     * Loads the local stage asynchronously: mints the HttpOnly stage session cookie off the
+     * main thread (avoiding NetworkOnMainThreadException on real Android), then posts loadUrl
+     * to the UI thread.
+     */
     fun loadLocalStage(): Boolean {
         val kernel = kernelClientProvider() ?: run {
             logger?.warn("stage", "Kernel client unavailable; stage not loaded")
             return false
         }
         attachKernelEvents()
-        val session = kernel.createStageSession()
-        if (!session.success) {
-            logger?.warn("stage", "Stage session bootstrap failed", mapOf("error" to (session.error ?: "unknown")))
-            return false
+        sessionExecutor.execute {
+            val session = kernel.createStageSession()
+            if (!session.success) {
+                logger?.warn("stage", "Stage session bootstrap failed", mapOf("error" to (session.error ?: "unknown")))
+                return@execute
+            }
+            post {
+                applyStageSessionCookie(kernel, session)
+                loadStartedAtMs = System.currentTimeMillis()
+                lastLoadStartForMetrics = loadStartedAtMs
+                loadUrl(kernel.stageUrl())
+            }
         }
-        applyStageSessionCookie(kernel, session)
-        loadStartedAtMs = System.currentTimeMillis()
-        lastLoadStartForMetrics = System.currentTimeMillis()
-        post { loadUrl(kernel.stageUrl()) }
         return true
     }
 
-    /** Reload triggered by a kernel `stage.reload` event or the native rescue panel. */
+    /**
+     * Reload triggered by a kernel `stage.reload` event or the native rescue panel.
+     * Refreshes the HttpOnly session cookie off the UI thread, then reloads (or loads if blank).
+     */
     fun reloadStage(reason: String = "manual") {
         val kernel = kernelClientProvider()
         if (kernel == null) {
             logger?.warn("stage", "Reload skipped: no kernel client", mapOf("reason" to reason))
             return
         }
-        // Refresh the HttpOnly session cookie before reloading.
-        applyStageSessionCookie(kernel, kernel.createStageSession())
-        hotReloadPending = true
-        hotReloadStartedAtMs = System.currentTimeMillis()
-        loadStartedAtMs = hotReloadStartedAtMs
-        lastLoadStartForMetrics = hotReloadStartedAtMs
-        logger?.info("stage", "Reloading main stage", mapOf("reason" to reason))
-        post { reload() }
+        sessionExecutor.execute {
+            val session = kernel.createStageSession()
+            post {
+                if (session.success) {
+                    applyStageSessionCookie(kernel, session)
+                }
+                hotReloadPending = true
+                hotReloadStartedAtMs = System.currentTimeMillis()
+                loadStartedAtMs = hotReloadStartedAtMs
+                lastLoadStartForMetrics = hotReloadStartedAtMs
+                logger?.info("stage", "Reloading main stage", mapOf("reason" to reason))
+                if (url.isNullOrBlank() || url == "about:blank") {
+                    loadUrl(kernel.stageUrl())
+                } else {
+                    reload()
+                }
+            }
+        }
     }
 
     fun reloadCount(): Int = reloadCount
@@ -149,6 +174,7 @@ class MainStageWebView(
 
     override fun destroy() {
         detachKernelEvents()
+        sessionExecutor.shutdownNow()
         super.destroy()
     }
 

@@ -8,8 +8,8 @@
   --ok: #22c55e;
   --warn: #f59e0b;
   --err: #ef4444;
-  --safe-top: env(safe-area-inset-top, 16px);
-  --safe-bottom: env(safe-area-inset-bottom, 16px);
+  --safe-top: var(--morphstage-inset-top, env(safe-area-inset-top, 16px));
+  --safe-bottom: var(--morphstage-inset-bottom, env(safe-area-inset-bottom, 16px));
 }
 
 * {

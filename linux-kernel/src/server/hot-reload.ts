@@ -48,12 +48,25 @@ export class HotReloadWatcher {
         });
         this.watchers.push(watcher);
       } catch {
-        // Fallback to non-recursive watch on Linux kernels or filesystems without recursive fs.watch
-        const watcher = fs.watch(dir, (_eventType, filename) => {
-          const changed = filename ? path.join(dir, filename.toString()) : dir;
-          this.scheduleReload(changed);
-        });
-        this.watchers.push(watcher);
+        // Fallback to non-recursive watch on Linux kernels or PRoot without recursive fs.watch
+        try {
+          const watcher = fs.watch(dir, (_eventType, filename) => {
+            const changed = filename ? path.join(dir, filename.toString()) : dir;
+            this.scheduleReload(changed);
+          });
+          watcher.on('error', (err) => {
+            this.logger.warn('hot-reload', 'Fallback file watcher error', {
+              dir,
+              error: err.message,
+            });
+          });
+          this.watchers.push(watcher);
+        } catch (fallbackErr) {
+          this.logger.warn('hot-reload', 'File watcher unavailable; manual reload endpoint remains active', {
+            dir,
+            error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          });
+        }
       }
     }
     this.enabled = true;

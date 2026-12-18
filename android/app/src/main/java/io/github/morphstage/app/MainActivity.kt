@@ -35,7 +35,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         configureOriginOsHighRefresh()
         recordDeviceBaseline()
-        kernelClient = app.runtime.createKernelClient()
+        kernelClient = app.runtime.createKernelClient().also { it.connect() }
 
         val actions = RescueActions(app.runtime, app.automation) { kernelClient }
         rescue = actions

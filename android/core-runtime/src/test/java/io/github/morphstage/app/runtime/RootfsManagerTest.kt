@@ -11,6 +11,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -155,5 +156,52 @@ class RootfsManagerTest {
             }
         }
         assertEquals("old-base", File(pm.rootfsBase, "old-marker").readText())
+    }
+
+    private fun makeTarGzWithPaxAndExec(): ByteArray {
+        val tarBytes = ByteArrayOutputStream()
+        fun writeEntry(name: String, modeOctal: String, typeFlag: Char, content: ByteArray) {
+            val header = ByteArray(512)
+            name.toByteArray(Charsets.UTF_8).copyInto(header, 0, 0, minOf(name.length, 100))
+            modeOctal.padStart(7, '0').toByteArray().copyInto(header, 100)
+            "0000000".toByteArray().copyInto(header, 108)
+            "0000000".toByteArray().copyInto(header, 116)
+            content.size.toString(8).padStart(11, '0').toByteArray().copyInto(header, 124)
+            "00000000000".toByteArray().copyInto(header, 136)
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = typeFlag.code.toByte()
+            "ustar\u000000".toByteArray().copyInto(header, 257)
+            val checksum = header.sumOf { it.toInt() and 0xff }
+            checksum.toString(8).padStart(6, '0').toByteArray().copyInto(header, 148)
+            header[154] = 0
+            header[155] = ' '.code.toByte()
+            tarBytes.write(header)
+            tarBytes.write(content)
+            val pad = (512 - (content.size % 512)) % 512
+            if (pad > 0) tarBytes.write(ByteArray(pad))
+        }
+
+        writeEntry("PaxHeaders.0/usr", "0000644", 'x', "20 mtime=1700000000\n".toByteArray())
+        writeEntry("lib/ld-linux-aarch64.so.1", "0000755", '0', "glibc-loader".toByteArray())
+        writeEntry("usr/bin/node", "0000755", '0', "#!/bin/sh\necho ok\n".toByteArray())
+        tarBytes.write(ByteArray(1024))
+
+        val gz = ByteArrayOutputStream()
+        GZIPOutputStream(gz).use { it.write(tarBytes.toByteArray()) }
+        return gz.toByteArray()
+    }
+
+    @Test fun extractsTarGzPreservingExecutableBitAndSkippingPaxHeaders() {
+        val archive = makeTarGzWithPaxAndExec()
+        TestHttpServer { TestHttpResponse(body = archive) }.use { server ->
+            val mgr = RootfsManager(pm, logger, listOf(server.url("/rootfs.tar.gz")), sha256(archive))
+            mgr.downloadAndActivate()
+            val nodeBin = File(pm.rootfsBase, "usr/bin/node")
+            val loader = File(pm.rootfsBase, "lib/ld-linux-aarch64.so.1")
+            assertTrue(nodeBin.exists())
+            assertTrue("usr/bin/node must preserve POSIX executable bit", nodeBin.canExecute())
+            assertTrue("ld-linux-aarch64.so.1 must preserve POSIX executable bit", loader.canExecute())
+            assertFalse(File(pm.rootfsBase, "PaxHeaders.0").exists())
+        }
     }
 }
