@@ -119,6 +119,40 @@ class ProotLauncherTest {
         assertNull(launcher.locateLoader(null))
     }
 
+    @Test fun stripsAndroidHostEnvironmentAndKeepsGuestPath() {
+        val inherited = mutableMapOf(
+            "LD_PRELOAD" to "/system/lib64/libfoo.so",
+            "LD_LIBRARY_PATH" to "/system/lib64",
+            "ANDROID_ROOT" to "/system",
+            "CLASSPATH" to "/system/framework/x.jar",
+            "KEEP" to "yes",
+        )
+        ProotLauncher.applyEnvironment(inherited, mapOf(
+            "PATH" to ProotLauncher.LINUX_PATH,
+            "PROOT_LOADER" to "/data/app/x/lib/libproot-loader.so",
+        ))
+        assertTrue(inherited["LD_PRELOAD"] == null)
+        assertTrue(inherited["LD_LIBRARY_PATH"] == null)
+        assertTrue(inherited["ANDROID_ROOT"] == null)
+        assertTrue(inherited["CLASSPATH"] == null)
+        assertEquals("yes", inherited["KEEP"])
+        assertEquals(ProotLauncher.LINUX_PATH, inherited["PATH"])
+        assertEquals("/data/app/x/lib/libproot-loader.so", inherited["PROOT_LOADER"])
+    }
+
+    @Test fun guestEnvIncludesLinuxPathLangAndNoEnvWrapperCommand() {
+        val (pm, logger, launcher) = setup()
+        val cfg = config(pm)
+        var capturedEnv: Map<String, String>? = null
+        var capturedCommand: List<String>? = null
+        launcher.start(cfg) { c, e, _ -> capturedCommand = c; capturedEnv = e; FakeProcess(0, "") }
+        assertEquals(ProotLauncher.LINUX_PATH, capturedEnv!!["PATH"])
+        assertEquals("C.UTF-8", capturedEnv!!["LANG"])
+        assertEquals("/usr/bin/node", cfg.command.first())
+        assertTrue(!capturedCommand!!.contains("/usr/bin/env"))
+        launcher.stop()
+    }
+
     @Test fun passesLoaderPathViaEnvironmentAndKeepsLink2SymlinkFlag() {
         val (pm, logger, launcher) = setup()
         val loader = File(tmp.root, "libproot-loader.so").apply { writeText("loader-fixture") }

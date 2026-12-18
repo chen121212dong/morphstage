@@ -45,15 +45,17 @@ fun RescuePanel(
     bootReady: Boolean = false,
     onRetryBoot: () -> Unit = {},
 ) {
+    var statusLine by remember { mutableStateOf("原生急救面板就绪（白屏可用）") }
+    var diagnostics by remember { mutableStateOf(actions.diagnosticsText()) }
+    var metrics by remember { mutableStateOf(actions.metricsText()) }
     // Only automatically open the rescue panel when boot failed; a successful boot stays full-screen.
     var expanded by remember { mutableStateOf(bootError != null) }
     LaunchedEffect(bootError, bootReady) {
         if (bootError != null) expanded = true
         else if (bootReady) expanded = false
+        diagnostics = actions.diagnosticsText()
+        metrics = actions.metricsText()
     }
-    var statusLine by remember { mutableStateOf("原生急救面板就绪（白屏可用）") }
-    var diagnostics by remember { mutableStateOf(actions.diagnosticsText()) }
-    var metrics by remember { mutableStateOf(actions.metricsText()) }
 
     Box(modifier = modifier, contentAlignment = Alignment.BottomCenter) {
         if (expanded) {

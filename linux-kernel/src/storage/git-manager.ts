@@ -253,9 +253,26 @@ export class WorkspaceGitManager {
     }
   }
 
+  private resolveGitBinary(): string {
+    const override = process.env.MORPHSTAGE_GIT_BIN?.trim();
+    if (override) {
+      return override;
+    }
+    if (process.platform !== 'win32' && fs.existsSync('/usr/bin/git')) {
+      return '/usr/bin/git';
+    }
+    return 'git';
+  }
+
   private runGit(args: string[]): string {
+    const basePath = process.env.PATH ?? '';
+    const ensuredPath =
+      process.platform === 'win32'
+        ? basePath
+        : [basePath, '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':');
+
     return execFileSync(
-      'git',
+      this.resolveGitBinary(),
       ['-c', `safe.directory=${this.partitions.paths.workspace}`, ...args],
       {
         cwd: this.partitions.paths.workspace,
@@ -263,6 +280,7 @@ export class WorkspaceGitManager {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
+          PATH: ensuredPath,
           GIT_TERMINAL_PROMPT: '0',
         },
       }

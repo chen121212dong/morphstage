@@ -53,7 +53,7 @@ class RuntimeBootstrapper(
     private val kernelClientProvider: () -> KernelClient,
     private val connectKernel: (KernelClient) -> Unit = { it.connect() },
     private val healthCheck: (KernelClient) -> Boolean = { client ->
-        client.health().let { it.success && it.value?.ok == true }
+        client.health(quiet = true).let { it.success && it.value?.ok == true }
     },
     private val onProgress: (BootProgress) -> Unit = {},
     private val healthPollAttempts: Int = 120,
@@ -144,10 +144,11 @@ class RuntimeBootstrapper(
             onProgress(BootProgress(stage, "等待内核健康检查就绪"))
             val client = kernelClientProvider()
             val healthStartedAt = metrics.start()
-            if (!waitForHealth(client)) {
+            val healthFailure = waitForHealth(client)
+            if (healthFailure != null) {
                 // Do not leave a half-dead PRoot behind: a retry should start clean.
                 runCatching { launcher.stop(500) }
-                return fail(stage, "内核未在预期时间内就绪（token/端口或 Node 启动失败）")
+                return fail(stage, healthFailure)
             }
             metrics.end(StartupPhase.NODE_READY, healthStartedAt, "health-poll")
 
@@ -193,12 +194,27 @@ class RuntimeBootstrapper(
         }
     }
 
-    private fun waitForHealth(client: KernelClient): Boolean {
+    private fun waitForHealth(client: KernelClient): String? {
         repeat(healthPollAttempts.coerceAtLeast(1)) { attempt ->
-            if (healthCheck(client)) return true
+            if (healthCheck(client)) return null
+            val state = launcher.state()
+            if (state == ProotState.FAILED || state == ProotState.STOPPED) {
+                val exit = launcher.lastExit()
+                val details = buildList {
+                    exit?.let { add("exitCode=${it.exitCode}") }
+                    exit?.signalName?.let { add("signal=$it") }
+                    val tail = exit?.stderrTail?.takeLast(5)?.filter { it.isNotBlank() }.orEmpty()
+                    if (tail.isNotEmpty()) add("stderr=${tail.joinToString(" | ")}")
+                }.joinToString(", ")
+                return if (details.isEmpty()) {
+                    "内核进程已退出（state=$state），未通过健康检查"
+                } else {
+                    "内核进程已退出（$details）"
+                }
+            }
             if (attempt < healthPollAttempts - 1) runCatching { sleep(healthPollIntervalMs) }
         }
-        return false
+        return "内核未在预期时间内就绪（token/端口或 Node 启动失败）"
     }
 
     /** Supports both the bundled kernel (index.js) and the raw TypeScript source tree. */
@@ -210,7 +226,7 @@ class RuntimeBootstrapper(
     }
 
     private fun commandFor(kernelEntry: String): List<String> = listOf(
-        "/usr/bin/env", "PROOT_NO_SECCOMP=1", "/usr/bin/node", kernelEntry,
+        "/usr/bin/node", kernelEntry,
     )
 
     private fun kernelEnvironment(token: String): Map<String, String> = mapOf(
@@ -230,7 +246,6 @@ class RuntimeBootstrapper(
 
     companion object {
         val DEFAULT_COMMAND = listOf(
-            "/usr/bin/env", "PROOT_NO_SECCOMP=1",
             "/usr/bin/node", "/runtime/kernel/index.js",
         )
     }

@@ -1,5 +1,6 @@
 package io.github.morphstage.app.runtime
 
+import com.google.gson.Gson
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -28,6 +29,7 @@ class DiagnosticsLogger(
     private val lock = Any()
     private val entries = ArrayDeque<DiagnosticEntry>()
     private val baseName = "app.log"
+    private val gson = Gson()
 
     init {
         if (!diagnosticsDir.exists()) diagnosticsDir.mkdirs()
@@ -80,7 +82,8 @@ class DiagnosticsLogger(
             sb.append("{\"timestamp\":\"").append(escape(e.timestamp))
                 .append("\",\"level\":\"").append(e.level.name.lowercase(Locale.ROOT))
                 .append("\",\"category\":\"").append(escape(e.category))
-                .append("\",\"message\":\"").append(escape(e.message)).append("\"}")
+                .append("\",\"message\":\"").append(escape(e.message)).append("\"")
+                .append(",\"meta\":").append(gson.toJson(e.meta)).append("}")
         }
         sb.append("]}")
         return sb.toString()
@@ -94,7 +97,8 @@ class DiagnosticsLogger(
                 append("{\"timestamp\":\"").append(escape(entry.timestamp))
                 append("\",\"level\":\"").append(entry.level.name.lowercase(Locale.ROOT))
                 append("\",\"category\":\"").append(escape(entry.category))
-                append("\",\"message\":\"").append(escape(entry.message)).append("\"}\n")
+                append("\",\"message\":\"").append(escape(entry.message)).append("\"")
+                append(",\"meta\":").append(gson.toJson(entry.meta)).append("}\n")
             }
             file.appendText(line)
         }

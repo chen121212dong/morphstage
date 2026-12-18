@@ -63,6 +63,15 @@ class KernelClientTest {
         }
     }
 
+    @Test fun quietHealthPollDoesNotFloodDiagnosticsWhileKernelStarts() {
+        val logger = DiagnosticsLogger(tmp.newFolder("diag-quiet"))
+        TestHttpServer { TestHttpResponse(503, "Unavailable") }.use { server ->
+            val client = newClient(server.port, logger = logger)
+            repeat(10) { assertFalse(client.health(quiet = true).success) }
+            assertTrue(logger.recent(50).none { it.category == "kernel-http" })
+        }
+    }
+
     @Test fun gitEndpointsUseExpectedPathsAndBodies() {
         TestHttpServer { req ->
             when (req.path) {

@@ -127,23 +127,27 @@ class KernelClient(
         .url(normalizedBase + path)
         .header("Authorization", "Bearer $token")
 
-    private fun execute(request: Request): KernelCallResult<JsonElement> {
+    private fun execute(request: Request, quiet: Boolean = false): KernelCallResult<JsonElement> {
         return try {
             httpClient.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    logger?.warn("kernel-http", "Kernel request rejected", mapOf(
-                        "status" to response.code, "path" to request.url.encodedPath,
-                    ))
+                    if (!quiet) {
+                        logger?.warn("kernel-http", "Kernel request rejected", mapOf(
+                            "status" to response.code, "path" to request.url.encodedPath,
+                        ))
+                    }
                     return KernelCallResult(false, null, extractError(body, response.code), response.code)
                 }
                 val parsed = runCatching { gsonParser.parse(body) }.getOrNull()
                 KernelCallResult(true, parsed, null, response.code, response.headers["Set-Cookie"])
             }
         } catch (t: Throwable) {
-            logger?.warn("kernel-http", "Kernel request failed", mapOf(
-                "path" to request.url.encodedPath, "error" to (t.message ?: t.javaClass.simpleName),
-            ))
+            if (!quiet) {
+                logger?.warn("kernel-http", "Kernel request failed", mapOf(
+                    "path" to request.url.encodedPath, "error" to (t.message ?: t.javaClass.simpleName),
+                ))
+            }
             KernelCallResult(false, null, t.message ?: t.javaClass.simpleName, 0)
         }
     }
@@ -154,8 +158,8 @@ class KernelClient(
         return msg ?: "HTTP $code"
     }
 
-    fun health(): KernelCallResult<KernelHealth> {
-        val r = execute(authorizedRequest("/api/v1/health").get().build())
+    fun health(quiet: Boolean = false): KernelCallResult<KernelHealth> {
+        val r = execute(authorizedRequest("/api/v1/health").get().build(), quiet)
         val obj = r.value?.takeIf { it.isJsonObject }?.asJsonObject
             ?: return KernelCallResult(false, null, r.error ?: "Invalid health payload", r.statusCode)
         return KernelCallResult(true, KernelHealth(

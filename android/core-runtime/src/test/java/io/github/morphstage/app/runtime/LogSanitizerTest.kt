@@ -56,4 +56,20 @@ class LogSanitizerTest {
         assertFalse(text.contains("abcdefghijklmnop"))
         assertFalse(text.contains("PRIVATE KEY SECRET"))
     }
+
+    @Test fun snapshotJsonRetainsSanitizedMeta() {
+        val dir = tmp.newFolder("diag-meta")
+        val logger = DiagnosticsLogger(dir)
+        logger.sanitizer.registerSecret("a".repeat(64))
+        logger.error("proot", "PRoot exited", mapOf(
+            "exitCode" to 1,
+            "stderr" to "Authorization: Bearer ${"a".repeat(64)}",
+            "token" to "should-not-leak",
+        ))
+        val snapshot = logger.snapshotJson()
+        assertTrue(snapshot.contains("\"meta\""))
+        assertTrue(snapshot.contains("\"exitCode\":1"))
+        assertFalse(snapshot.contains("a".repeat(64)))
+        assertFalse(snapshot.contains("should-not-leak"))
+    }
 }

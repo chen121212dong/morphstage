@@ -189,6 +189,29 @@ class RuntimeBootstrapperTest {
         assertTrue(result.message.contains("未在预期时间"))
     }
 
+    @Test fun kernelExitFailsFastAndExposesExitReason() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }
+        val process = object : ProotLauncher.ManagedProcess {
+            override fun waitForExit(): Int {
+                Thread.sleep(50)
+                return 1
+            }
+            override fun stderrStream(): InputStream = ByteArrayInputStream("Error: Cannot find module '/runtime/kernel/index.js'\n".toByteArray())
+            override fun destroy(graceMs: Long): Boolean = true
+        }
+        val result = f.bootstrapper(
+            f.assets(), nativeDir(), client = client(),
+            processFactory = { _, _, _ -> process },
+            health = { Thread.sleep(100); false },
+        ).run()
+        assertFalse(result.ready)
+        assertEquals(BootStage.WAIT_KERNEL, result.stage)
+        assertTrue(result.message.contains("退出"))
+        assertTrue(result.message.contains("exitCode=1"))
+        assertTrue(result.message.contains("Cannot find module"))
+    }
+
     @Test fun bundledKernelIndexJsIsSelectedAsEntry() {
         val f = setup()
         File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }

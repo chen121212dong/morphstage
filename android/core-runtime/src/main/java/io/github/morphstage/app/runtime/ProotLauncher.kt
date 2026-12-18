@@ -13,7 +13,7 @@ data class ProotStartConfig(
     val rootfs: File,
     val hostRoot: File,
     val bindings: List<MountBinding>,
-    val command: List<String> = listOf("/usr/bin/env", "PROOT_NO_SECCOMP=1", "/usr/bin/node", "/runtime/kernel/index.js"),
+    val command: List<String> = listOf("/usr/bin/node", "/runtime/kernel/index.js"),
     val environment: Map<String, String> = emptyMap(),
     val workDir: File? = null,
 )
@@ -229,6 +229,8 @@ class ProotLauncher(
             put("PROOT_TMP_DIR", File(partitions.downloads, "tmp").apply { mkdirs() }.absolutePath)
             put("PROOT_NO_SECCOMP", "1")
             config.loader?.let { put("PROOT_LOADER", it.absolutePath) }
+            put("PATH", LINUX_PATH)
+            put("LANG", "C.UTF-8")
             put("HOME", "/home/user")
             put("TMPDIR", "/tmp")
             put("MORPHSTAGE_ROOTFS_DIR", "/runtime/rootfs-base")
@@ -345,7 +347,8 @@ class ProotLauncher(
 
     class JavaProcess(private val process: Process) : ManagedProcess {
         override fun waitForExit(): Int = process.waitFor()
-        override fun stderrStream(): InputStream = process.errorStream
+        // defaultFactory merges stdout+stderr; the merged pipe is exposed as the input stream.
+        override fun stderrStream(): InputStream = process.inputStream
         override fun destroy(graceMs: Long): Boolean {
             process.destroy()
             val exited = process.waitFor(graceMs, TimeUnit.MILLISECONDS)
@@ -358,11 +361,27 @@ class ProotLauncher(
     }
 
     companion object {
+        const val LINUX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+        /** Android Zygote variables that must not leak into the glibc guest environment. */
+        private val ANDROID_HOST_ENV = listOf(
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "CLASSPATH", "BOOTCLASSPATH",
+            "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH", "ANDROID_DATA",
+            "ANDROID_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT",
+        )
+
+        /** Replaces inherited Android host vars with the sanitized guest environment. */
+        fun applyEnvironment(target: MutableMap<String, String>, env: Map<String, String>) {
+            for (key in ANDROID_HOST_ENV) target.remove(key)
+            target.putAll(env)
+        }
+
         fun defaultFactory(command: List<String>, env: Map<String, String>, workDir: File?): ManagedProcess {
             val pb = ProcessBuilder(command)
-            pb.environment().putAll(env)
+            applyEnvironment(pb.environment(), env)
             if (workDir != null) pb.directory(workDir)
-            pb.redirectErrorStream(false)
+            // Merge stdout+stderr so Node errors are captured by the diagnostics reader.
+            pb.redirectErrorStream(true)
             return JavaProcess(pb.start())
         }
     }
