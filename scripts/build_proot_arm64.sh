@@ -48,6 +48,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+
 NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK:-}}}"
 if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
   for candidate in \
