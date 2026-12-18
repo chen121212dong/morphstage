@@ -176,6 +176,9 @@ static inline void *morphstage_memset_explicit(void *s, int c, size_t n) {
 EOF
 
 "${CC}" -O2 -fPIC -c talloc.c -o talloc.o -I. \
+  -DTALLOC_BUILD_VERSION_MAJOR=2 \
+  -DTALLOC_BUILD_VERSION_MINOR=5 \
+  -DTALLOC_BUILD_VERSION_RELEASE=0 \
   -DHAVE_CONSTRUCTOR_ATTRIBUTE=1 \
   -DHAVE_GETAUXVAL=1 \
   -DHAVE_SYS_AUXV_H=1 \
