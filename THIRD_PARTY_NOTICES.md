@@ -7,14 +7,25 @@
 
 本项目主仓采用 MIT License，全文见 [LICENSE](LICENSE)（版权持有人：`chen121212dong`，2026）。
 
-## PRoot（GPL-2.0）
+## PRoot（GPL-2.0）与 talloc（LGPL-3.0-or-later）
 
-本项目计划以独立原生二进制/独立进程方式分发 PRoot。PRoot 采用 GNU General Public License v2.0（GPL-2.0）。
+本项目以独立原生二进制/独立进程方式分发 PRoot。PRoot 采用 GNU General Public License v2.0（GPL-2.0），其静态链接的内存池依赖 `talloc` 采用 LGPL-3.0-or-later。
 
-- 组件名称：PRoot（含 loader）
-- 当前阶段 0 仓库状态：`android/core-runtime/src/main/jniLibs/arm64-v8a/libproot.so`（4104 B）与 `libproot-loader.so`（4159 B）目前为用于验证 16 KB `PT_LOAD` 对齐与 APK `arm64-v8a` 打包链路的最小合法 ELF64 验证桩，**尚未打包第三方 GPL-2.0 PRoot 成品二进制**。
-- 正式真机与发布版本要求：在 vivo OriginOS 真机运行及任何对外发布前，必须通过 `scripts/fetch_proot_arm64.sh` 与 `scripts/check_16kb_alignment.py` 替换为经 NDK r27+ 16 KB 对齐编译的真实 PRoot（上游参考 `https://github.com/termux/proot`），并在此锁定精确版本/commit、SHA-256、是否修改、完整 GPL-2.0 许可证文本与对应源码归档地址。
-- 许可：GPL-2.0（独立于主仓 MIT 声明；分发 PRoot 二进制时须完整履行 GPL-2.0 对应源码提供义务）。
+- 组件名称：PRoot（含独立 unbundled loader，`PROOT_LOADER`）+ 静态链接 `libtalloc.a`
+- 上游版本与源码锁定（由 `scripts/build_proot_arm64.sh` 与 `.github/workflows/build-proot-arm64.yml` 在云端校验 SHA-256 并自动归档）：
+  - `termux/proot` `v5.1.107.105`（未修改）：`https://github.com/termux/proot/archive/v5.1.107.105.zip`，源码 SHA-256：`d41ccba799f2998b19f13b89cf1bcc756cdd1f264f8d74f41fbf6bcf77990971`
+  - Samba `talloc` `2.5.0`（未修改）：`https://www.samba.org/ftp/talloc/talloc-2.5.0.tar.gz`，源码 SHA-256：`912afa237510ae542a7733998eb18a12bcda35ab6729c8e2ddb43e8d0ebab007`
+- 16 KB 对齐构建参数：Android NDK（API 26+），`PROOT_UNBUNDLE_LOADER=/usr/libexec/proot`，`LDFLAGS` 与 `LOADER_LDFLAGS` 均显式注入 `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`。
+- 仓库与云端产物区分：
+  - Git 源码树中 `android/core-runtime/src/main/jniLibs/arm64-v8a/libproot.so`（4104 B）与 `libproot-loader.so`（4159 B）保持为轻量 16 KB ELF64 单元验证桩，不向主仓提交大体积二进制；
+  - GitHub Actions 流水线（`stage0-ci.yml` 与 `build-proot-arm64.yml`）在 `:app:assembleDebug` 打包前自动交叉编译真实 16 KB 对齐 `libproot.so` 与 `libproot-loader.so` 并通过 `scripts/check_16kb_alignment.py` 与体积下限审计，随 APK 一同归档 `COPYING.GPL-2.0.txt`、`PROOT_SHA256SUMS.txt` 及两份对应上游源码压缩包，完整履行 GPL-2.0 对应源码提供义务。
+- 许可：GPL-2.0（PRoot）/ LGPL-3.0-or-later（talloc），独立于主仓 MIT 声明。
+
+## arm64 glibc Rootfs（首次启动按需下载，不打入空壳 APK）
+
+- 构建流水线：`scripts/build_rootfs_arm64.sh` 与 `.github/workflows/build-rootfs-arm64.yml`
+- 基础镜像：官方 Debian `bookworm-slim`（`linux/arm64`，glibc，零 musl/Alpine），预装 `git`、`ca-certificates` 与官方 Node.js `v24.24.0`（`node-v24.24.0-linux-arm64.tar.xz`，SHA-256：`1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31`，MIT）。
+- 清单契约：`scripts/rootfs-manifest.json`（打包至 APK `assets/morphstage-runtime/rootfs-manifest.json`），发布 `stage0-rootfs-v1` 后锁定最终归档 SHA-256。
 
 ## 其他第三方组件（阶段 0 锁定清单）
 

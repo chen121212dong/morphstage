@@ -1,0 +1,75 @@
+name: Build arm64 PRoot (16 KB, GPL-2.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish compiled PRoot + GPL-2.0 source archive to GitHub Release tag stage0-proot-v1'
+        type: boolean
+        default: false
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  build-proot-arm64:
+    name: Cross-compile 16 KB arm64-v8a PRoot & Loader
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential curl unzip python3
+
+      - name: Locate or install Android NDK (r27+)
+        run: |
+          ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR=""
+          for d in "${ANDROID_SDK_DIR}"/ndk/29.* "${ANDROID_SDK_DIR}"/ndk/28.* "${ANDROID_SDK_DIR}"/ndk/27.*; do
+            if [ -d "${d}/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+              NDK_DIR="${d}"
+            fi
+          done
+          if [ -z "${NDK_DIR}" ]; then
+            SDKMANAGER="$(find "${ANDROID_SDK_DIR}" -maxdepth 4 -type f -name sdkmanager 2>/dev/null | head -n 1)"
+            set +o pipefail
+            yes | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --install "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_SDK_DIR}/ndk/27.2.12479018"
+          fi
+          echo "Using Android NDK: ${NDK_DIR}"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Cross-compile 16 KB aligned arm64-v8a PRoot & Loader
+        run: |
+          chmod +x scripts/build_proot_arm64.sh scripts/fetch_proot_arm64.sh
+          ./scripts/build_proot_arm64.sh --out dist-proot-arm64
+
+      - name: Upload PRoot binaries & GPL-2.0 source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: morphstage-proot-arm64-16kb
+          path: dist-proot-arm64/
+          retention-days: 90
+
+      - name: Publish PRoot Release (optional)
+        if: ${{ inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: stage0-proot-v1
+          name: Stage 0 arm64-v8a PRoot (16 KB, GPL-2.0)
+          body: |
+            16 KB page-aligned `arm64-v8a` PRoot (`v5.1.107.105`, GPL-2.0) and unbundled loader (`PROOT_LOADER`), statically linked against `talloc` (`2.5.0`, LGPL-3.0-or-later).
+
+            Both upstream source archives and `COPYING.GPL-2.0.txt` are attached in full compliance with GPL-2.0.
+          files: |
+            dist-proot-arm64/libproot.so
+            dist-proot-arm64/libproot-loader.so
+            dist-proot-arm64/PROOT_SHA256SUMS.txt
+            dist-proot-arm64/COPYING.GPL-2.0.txt
+            dist-proot-arm64/sources/*

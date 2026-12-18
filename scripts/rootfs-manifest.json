@@ -1,0 +1,10 @@
+{
+  "version": "stage0-rootfs-v1",
+  "arch": "arm64-v8a",
+  "libc": "glibc",
+  "nodeVersion": "24.24.0",
+  "sha256": "",
+  "mirrors": [
+    "https://github.com/chen121212dong/morphstage/releases/download/stage0-rootfs-v1/morphstage-rootfs-arm64-glibc.tar.gz"
+  ]
+}

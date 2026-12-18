@@ -1,0 +1,66 @@
+name: Build & Publish arm64 glibc Rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      rootfs_version:
+        description: 'Release tag / version for the arm64 glibc rootfs'
+        type: string
+        default: 'stage0-rootfs-v1'
+      publish_release:
+        description: 'Publish tarball + SHA256SUMS + rootfs-manifest.json to GitHub Release'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'stage0-rootfs-*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootfs-arm64:
+    name: Build Debian arm64 glibc + Node 24 + git Rootfs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build & audit arm64 glibc rootfs tarball
+        run: |
+          chmod +x scripts/build_rootfs_arm64.sh
+          VERSION="${{ inputs.rootfs_version || github.ref_name }}"
+          if [[ -z "${VERSION}" || "${VERSION}" == "main" ]]; then
+            VERSION="stage0-rootfs-v1"
+          fi
+          echo "ROOTFS_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          ./scripts/build_rootfs_arm64.sh --out dist-rootfs-arm64 --version "${VERSION}"
+
+      - name: Upload rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: morphstage-rootfs-arm64-glibc
+          path: dist-rootfs-arm64/
+          retention-days: 30
+
+      - name: Publish rootfs to GitHub Release
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/stage0-rootfs-') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.ROOTFS_VERSION }}
+          name: MorphStage arm64 glibc Rootfs (${{ env.ROOTFS_VERSION }})
+          body: |
+            Minimal Debian bookworm `arm64-v8a` glibc rootfs with official Node.js v24 + `git` + `ca-certificates` for MorphStage Stage 0 first-boot activation.
+
+            - Architecture: `arm64-v8a` (glibc only, zero musl/Alpine)
+            - Runtime: Node.js v24.24.0 (native erasable TypeScript execution) + `git`
+            - Verification: check `SHA256SUMS.txt` and `rootfs-manifest.json`
+          files: |
+            dist-rootfs-arm64/morphstage-rootfs-arm64-glibc.tar.gz
+            dist-rootfs-arm64/SHA256SUMS.txt
+            dist-rootfs-arm64/rootfs-manifest.json

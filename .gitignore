@@ -1,5 +1,8 @@
 # Local runtime & diagnostics
 .morphstage-runtime/
+dist-stage0/
+dist-proot-arm64/
+dist-rootfs-arm64/
 *.log
 *.jsonl
 *.part

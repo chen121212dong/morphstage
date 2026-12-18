@@ -18,10 +18,13 @@
 5. 生成 APK 与校验值，归档测试报告。
 6. 真机冒烟通过后创建 Release：安装包、校验值、发布说明、许可声明。
 
-> 阶段 0 已锁定 CI 平台为 **GitHub Actions**（仓库 `https://github.com/chen121212dong/morphstage`，工作流文件 `.github/workflows/stage0-ci.yml`）：
-> - `kernel-and-compliance`：在 `ubuntu-latest` 上使用 Node 24 执行 `linux-kernel` 自动化测试、`scripts/check_16kb_alignment.py --self-test`、`scripts/audit_compliance.py` 与主机侧基线测量。
-> - `android-build-and-test`：在 `ubuntu-latest` 上使用 JDK 21 + Android SDK 执行四模块单测（`:core-runtime`、`:core-automation`、`:ui-browser`、`:app`）、`:app:assembleDebug` 构建、APK `arm64-v8a` & 16 KB 对齐审计，生成 `SHA256SUMS.txt` 并归档 Artifact；推送 `v*` tag 时自动发布 GitHub Release（附带 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`）。
-> - **移动端本地开发约定**：在手机端开发时只运行秒级 Node 微内核测试与 Python 合规审计，重型 Android Gradle 编译打包统一交由 GitHub Actions 云端执行，避免本机满载卡顿发热。
+> 阶段 0 已锁定 CI 平台为 **GitHub Actions**（仓库 `https://github.com/chen121212dong/morphstage`），包含三条协作工作流：
+> - `.github/workflows/stage0-ci.yml`：
+>   - `kernel-and-compliance`：在 `ubuntu-latest` 上使用 Node 24 执行 `linux-kernel` 自动化测试、`scripts/check_16kb_alignment.py --self-test`、`scripts/audit_compliance.py`（含 `scripts/rootfs-manifest.json` 校验）与主机侧基线测量。
+>   - `android-build-and-test`：在 `ubuntu-latest` 上执行四模块单测后，通过 `scripts/build_proot_arm64.sh`（带缓存）云端交叉编译真实 16 KB 对齐 `arm64-v8a` `libproot.so` + `libproot-loader.so` 并注入 `jniLibs`，再执行 `:app:assembleDebug`、APK `arm64-v8a` & 16 KB & 真实体积审计，最终一并归档 Debug APK、`SHA256SUMS.txt`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`COPYING.GPL-2.0.txt`、`PROOT_SHA256SUMS.txt` 及 PRoot/talloc 源码包。
+> - `.github/workflows/build-proot-arm64.yml`：独立手动/可复用触发的 16 KB `arm64-v8a` PRoot + loader 交叉编译与 Release 发布工作流。
+> - `.github/workflows/build-rootfs-arm64.yml`：使用 QEMU arm64 + Debian `bookworm-slim` + 官方 Node.js `v24.24.0`（SHA-256 锁定）+ `git` 构建最小 arm64 glibc rootfs（`morphstage-rootfs-arm64-glibc.tar.gz`），静态审计零 musl 并发布至 GitHub Release `stage0-rootfs-v1` 同时生成锁定 SHA-256 的 `rootfs-manifest.json`。
+> - **移动端本地开发约定**：在手机端开发时只运行秒级 Node 微内核测试与 Python 合规审计，重型 Android Gradle / NDK / Docker 打包统一交由 GitHub Actions 云端执行，避免本机满载卡顿发热。
 
 ## 3. 版本与制品
 

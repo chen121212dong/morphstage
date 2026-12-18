@@ -13,6 +13,7 @@ Audits:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -144,6 +145,40 @@ def audit_android(errors: List[str], warnings: List[str]) -> None:
             errors.append("[AC-0-04] :app/build.gradle.kts must set useLegacyPackaging = true")
 
 
+def audit_rootfs_manifest(errors: List[str], warnings: List[str]) -> None:
+    manifest_file = REPO_ROOT / "scripts" / "rootfs-manifest.json"
+    if not manifest_file.is_file():
+        errors.append("Missing scripts/rootfs-manifest.json")
+        return
+
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"Invalid JSON in scripts/rootfs-manifest.json: {exc}")
+        return
+
+    if data.get("arch") != "arm64-v8a":
+        errors.append(f"[AC-0-04] rootfs-manifest.json arch must be arm64-v8a, got {data.get('arch')!r}")
+    if data.get("libc") != "glibc":
+        errors.append(f"[AC-R-02] rootfs-manifest.json libc must be glibc (no musl/Alpine), got {data.get('libc')!r}")
+
+    mirrors = data.get("mirrors")
+    if not isinstance(mirrors, list) or not mirrors:
+        errors.append("rootfs-manifest.json must declare at least one HTTPS mirror URL")
+    else:
+        for url in mirrors:
+            if not isinstance(url, str) or not url.startswith("https://"):
+                errors.append(f"rootfs-manifest.json mirror must use HTTPS: {url!r}")
+            elif FORBIDDEN_ALPINE_URL_PATTERN.search(url):
+                errors.append(f"[AC-R-02] Forbidden musl/Alpine URL in rootfs-manifest.json: {url}")
+
+    sha256 = data.get("sha256", "")
+    if sha256 == "":
+        warnings.append("scripts/rootfs-manifest.json sha256 is empty (run build-rootfs-arm64.yml and lock SHA-256 before device release)")
+    elif not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        errors.append(f"rootfs-manifest.json sha256 must be empty or 64 lowercase hex chars, got {sha256!r}")
+
+
 def main() -> int:
     errors: List[str] = []
     warnings: List[str] = []
@@ -151,6 +186,7 @@ def main() -> int:
     audit_licenses(errors)
     audit_linux_kernel(errors)
     audit_builtin_stage(errors)
+    audit_rootfs_manifest(errors, warnings)
     audit_android(errors, warnings)
 
     for warn in warnings:

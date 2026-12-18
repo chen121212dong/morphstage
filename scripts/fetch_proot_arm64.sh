@@ -3,14 +3,14 @@
 # Verified arm64-v8a PRoot + loader packaging helper.
 #
 # Policy:
-# - NEVER commit unverified or fake binaries into jniLibs/arm64-v8a/.
+# - NEVER install unverified binaries into jniLibs/arm64-v8a/.
 # - PRoot is licensed under GPL-2.0 (independent from MorphStage MIT).
 #   Whenever PRoot binaries are packaged/distributed, matching GPL-2.0 license text,
 #   source archive reference, and build flags MUST be recorded in THIRD_PARTY_NOTICES.md.
 #
 # Usage:
 #   # Validate & install locally built or downloaded PRoot binaries (16 KB page-aligned):
-#   PROOT_BIN=/path/to/proot PROOT_LOADER_BIN=/path/to/loader ./scripts/fetch_proot_arm64.sh
+#   PROOT_BIN=/path/to/libproot.so PROOT_LOADER_BIN=/path/to/libproot-loader.so ./scripts/fetch_proot_arm64.sh
 #
 #   # Or inspect existing jniLibs/arm64-v8a/ binaries:
 #   ./scripts/fetch_proot_arm64.sh --verify-only
@@ -18,7 +18,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TARGET_DIR="${REPO_ROOT}/android/app/src/main/jniLibs/arm64-v8a"
+TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/android/core-runtime/src/main/jniLibs/arm64-v8a}"
 CHECKER="${REPO_ROOT}/scripts/check_16kb_alignment.py"
 
 if [[ "${1:-}" == "--verify-only" ]]; then
@@ -29,8 +29,8 @@ if [[ "${1:-}" == "--verify-only" ]]; then
     exit 0
   fi
   python3 "${CHECKER}" "${TARGET_DIR}/libproot.so"
-  if [[ -f "${TARGET_DIR}/libproot_loader.so" ]]; then
-    python3 "${CHECKER}" "${TARGET_DIR}/libproot_loader.so"
+  if [[ -f "${TARGET_DIR}/libproot-loader.so" ]]; then
+    python3 "${CHECKER}" "${TARGET_DIR}/libproot-loader.so"
   fi
   exit 0
 fi
@@ -43,8 +43,9 @@ Usage:
 
 Notes for building 16 KB aligned PRoot (arm64-v8a, GPL-2.0):
   1. Upstream reference: https://github.com/termux/proot (GPL-2.0)
-  2. Link with Android NDK r27+ using: LDFLAGS="-Wl,-z,max-page-size=16384"
-  3. Record exact commit/tag, SHA-256 checksums, and source archive link in THIRD_PARTY_NOTICES.md.
+  2. Automated cloud build: .github/workflows/build-proot-arm64.yml (uses scripts/build_proot_arm64.sh)
+  3. Link with Android NDK r27+ using: LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+  4. Record exact commit/tag, SHA-256 checksums, and source archive link in THIRD_PARTY_NOTICES.md.
 EOF
   exit 2
 fi
@@ -70,12 +71,12 @@ echo "[2/3] Installing into ${TARGET_DIR}..."
 mkdir -p "${TARGET_DIR}"
 install -m 0755 "${PROOT_BIN}" "${TARGET_DIR}/libproot.so"
 if [[ -n "${PROOT_LOADER_BIN:-}" ]]; then
-  install -m 0755 "${PROOT_LOADER_BIN}" "${TARGET_DIR}/libproot_loader.so"
+  install -m 0755 "${PROOT_LOADER_BIN}" "${TARGET_DIR}/libproot-loader.so"
 fi
 
 echo "[3/3] SHA-256 checksums (record in THIRD_PARTY_NOTICES.md before release):"
 sha256sum "${TARGET_DIR}/libproot.so"
-if [[ -f "${TARGET_DIR}/libproot_loader.so" ]]; then
-  sha256sum "${TARGET_DIR}/libproot_loader.so"
+if [[ -f "${TARGET_DIR}/libproot-loader.so" ]]; then
+  sha256sum "${TARGET_DIR}/libproot-loader.so"
 fi
 echo "DONE: arm64-v8a PRoot native binaries verified and staged."

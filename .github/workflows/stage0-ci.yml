@@ -108,11 +108,48 @@ jobs:
             :app:testDebugUnitTest \
             --stacktrace
 
+      - name: Cache compiled 16 KB arm64 PRoot binaries
+        id: cache-proot
+        uses: actions/cache@v4
+        with:
+          path: dist-proot-arm64
+          key: proot-arm64-16kb-${{ hashFiles('scripts/build_proot_arm64.sh') }}
+
+      - name: Cross-compile real 16 KB arm64-v8a PRoot & Loader (GPL-2.0)
+        if: steps.cache-proot.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential curl unzip python3
+          ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR=""
+          for d in "${ANDROID_SDK_DIR}"/ndk/29.* "${ANDROID_SDK_DIR}"/ndk/28.* "${ANDROID_SDK_DIR}"/ndk/27.*; do
+            if [ -d "${d}/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+              NDK_DIR="${d}"
+            fi
+          done
+          if [ -z "${NDK_DIR}" ]; then
+            SDKMANAGER="$(find "${ANDROID_SDK_DIR}" -maxdepth 4 -type f -name sdkmanager 2>/dev/null | head -n 1)"
+            set +o pipefail
+            yes | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --install "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_SDK_DIR}/ndk/27.2.12479018"
+          fi
+          chmod +x scripts/build_proot_arm64.sh scripts/fetch_proot_arm64.sh
+          ANDROID_NDK_HOME="${NDK_DIR}" ./scripts/build_proot_arm64.sh --out dist-proot-arm64
+
+      - name: Stage real 16 KB arm64 PRoot binaries into jniLibs
+        run: |
+          chmod +x scripts/fetch_proot_arm64.sh
+          PROOT_BIN=dist-proot-arm64/libproot.so \
+          PROOT_LOADER_BIN=dist-proot-arm64/libproot-loader.so \
+            ./scripts/fetch_proot_arm64.sh
+
       - name: Build arm64-v8a Debug APK
         working-directory: android
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Audit built APK ABI & 16 KB ELF alignment (AC-0-04)
+      - name: Audit built APK ABI, real PRoot binary & 16 KB ELF alignment (AC-0-04)
         run: |
           APK_PATH="$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)"
           if [ -z "${APK_PATH}" ]; then
@@ -120,13 +157,25 @@ jobs:
             exit 1
           fi
           echo "APK_PATH=${APK_PATH}" >> "$GITHUB_ENV"
-          python3 scripts/check_16kb_alignment.py --apk "${APK_PATH}"
+          python3 scripts/check_16kb_alignment.py --apk "${APK_PATH}" --require-native-libs
+          python3 -c "
+          import zipfile, sys
+          with zipfile.ZipFile('${APK_PATH}') as z:
+              proot_info = z.getinfo('lib/arm64-v8a/libproot.so')
+              loader_info = z.getinfo('lib/arm64-v8a/libproot-loader.so')
+              print(f'Packaged libproot.so={proot_info.file_size} B, libproot-loader.so={loader_info.file_size} B')
+              if proot_info.file_size < 20000:
+                  print('ERROR: libproot.so in APK is still a stub (<20KB)!', file=sys.stderr)
+                  sys.exit(1)
+          "
 
       - name: Generate SHA256SUMS.txt & stage release artifacts
         run: |
-          mkdir -p dist-stage0
+          mkdir -p dist-stage0/proot-sources
           cp "${APK_PATH}" dist-stage0/morphstage-stage0-arm64-debug.apk
           cp LICENSE THIRD_PARTY_NOTICES.md dist-stage0/
+          cp dist-proot-arm64/COPYING.GPL-2.0.txt dist-proot-arm64/PROOT_SHA256SUMS.txt dist-stage0/
+          cp -f dist-proot-arm64/sources/* dist-stage0/proot-sources/
           (cd dist-stage0 && sha256sum morphstage-stage0-arm64-debug.apk > SHA256SUMS.txt)
           cat dist-stage0/SHA256SUMS.txt
 
@@ -158,4 +207,7 @@ jobs:
             dist-stage0/SHA256SUMS.txt
             dist-stage0/LICENSE
             dist-stage0/THIRD_PARTY_NOTICES.md
+            dist-stage0/COPYING.GPL-2.0.txt
+            dist-stage0/PROOT_SHA256SUMS.txt
+            dist-stage0/proot-sources/*
           generate_release_notes: true
