@@ -20,11 +20,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Native rescue panel rendered ABOVE the WebView. It is deliberately not a WebView and
@@ -49,6 +53,7 @@ fun RescuePanel(
     var diagnostics by remember { mutableStateOf(actions.diagnosticsText()) }
     var metrics by remember { mutableStateOf(actions.metricsText()) }
     var exitSnapshot by remember { mutableStateOf(actions.prootExitSnapshot()) }
+    val scope = rememberCoroutineScope()
     // Only automatically open the rescue panel when boot failed; a successful boot stays full-screen.
     var expanded by remember { mutableStateOf(bootError != null) }
     LaunchedEffect(bootError, bootReady) {
@@ -88,7 +93,14 @@ fun RescuePanel(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { statusLine = onRestartProot() }) { Text("重启 PRoot") }
-                        Button(onClick = { statusLine = onRollback() }) { Text("一键 Git 回滚") }
+                        Button(onClick = {
+                            // Kernel HTTP Git rollback is blocking I/O; never run it on the UI thread.
+                            scope.launch {
+                                statusLine = "Git 回滚中…"
+                                val message = withContext(Dispatchers.IO) { onRollback() }
+                                statusLine = message
+                            }
+                        }) { Text("一键 Git 回滚") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { onReloadWebView(); statusLine = "WebView 重载已请求" }) { Text("重载 WebView") }

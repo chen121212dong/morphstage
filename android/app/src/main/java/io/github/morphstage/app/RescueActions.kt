@@ -49,12 +49,34 @@ class RescueActions(
     }
 
     fun rollbackGit(): String {
+        // Prefer the kernel's Git service: on a real Android device /usr/bin/git only exists
+        // inside the PRoot rootfs, not on the Android host.
+        val kernel = kernelProvider()
+        if (kernel != null) {
+            val result = runCatching { kernel.gitRollback() }.getOrNull()
+            if (result != null && result.success) {
+                val rollback = result.value
+                return if (rollback?.rolledBack == true) {
+                    "Git 已回滚：${rollback.previousCommit?.take(8)} → ${rollback.currentCommit?.take(8)}"
+                } else {
+                    "Git 回滚未执行：${result.error ?: "内核未返回回滚结果"}"
+                }
+            }
+            runtime.logger.warn("rescue", "Kernel git rollback unavailable; falling back to host git", mapOf(
+                "error" to (result?.error ?: "kernel unavailable"),
+            ))
+        }
         return try {
             val summary = runtime.git.rollback()
             "Git 已回滚：${summary.previousCommit?.take(8)} → ${summary.currentCommit?.take(8)}"
         } catch (t: Throwable) {
             runtime.logger.warn("rescue", "Git rollback failed", mapOf("error" to t.message))
-            "Git 回滚失败：${t.message}"
+            val hostGitAvailable = runtime.git.runGit(listOf("--version")).ok
+            if (!hostGitAvailable) {
+                "Git 回滚失败：内核未就绪且安卓宿主无 git，请先重启 PRoot 内核后再回滚"
+            } else {
+                "Git 回滚失败：${t.message}"
+            }
         }
     }
 

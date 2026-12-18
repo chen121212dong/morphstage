@@ -1,7 +1,13 @@
 package io.github.morphstage.app
 
 import io.github.morphstage.app.automation.Stage0DegradedAutomationController
+import io.github.morphstage.app.runtime.KernelClient
 import io.github.morphstage.app.runtime.RuntimeServices
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,5 +83,29 @@ class RescueActionsTest {
         val services = runtime()
         val rescue = RescueActions(services, Stage0DegradedAutomationController()) { null }
         org.junit.Assert.assertNull(rescue.prootExitSnapshot())
+    }
+
+    @Test fun rollbackPrefersKernelHttpService() {
+        val services = runtime()
+        var calledPath: String? = null
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                calledPath = request.url.encodedPath
+                val body = "{\"rolledBack\":true,\"previousCommit\":\"abcdef1234567890\",\"currentCommit\":\"12345678\"}"
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val kernel = KernelClient("http://127.0.0.1:18765", "d".repeat(64), http)
+        val rescue = RescueActions(services, Stage0DegradedAutomationController()) { kernel }
+        val message = rescue.rollbackGit()
+        assertEquals("/api/v1/git/rollback", calledPath)
+        assertTrue(message.contains("Git 已回滚"))
+        assertTrue(message.contains("abcdef12"))
     }
 }
