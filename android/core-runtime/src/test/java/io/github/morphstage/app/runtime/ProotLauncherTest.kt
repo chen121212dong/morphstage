@@ -2,6 +2,7 @@ package io.github.morphstage.app.runtime
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -107,6 +108,38 @@ class ProotLauncherTest {
         val result = launcher.start(cfg) { _, _, _ -> FakeProcess(0, "") }
         assertEquals(false, result.started)
         assertEquals(ProotState.FAILED, launcher.state())
+    }
+
+    @Test fun loaderLookupDoesNotFallBackToGlibcDynamicLoader() {
+        val (pm, _, launcher) = setup()
+        File(pm.rootfsBase, "usr/lib/ld-linux-aarch64.so.1").apply {
+            parentFile!!.mkdirs()
+            writeText("glibc-loader")
+        }
+        assertNull(launcher.locateLoader(null))
+    }
+
+    @Test fun passesLoaderPathViaEnvironmentAndKeepsLink2SymlinkFlag() {
+        val (pm, logger, launcher) = setup()
+        val loader = File(tmp.root, "libproot-loader.so").apply { writeText("loader-fixture") }
+        val exe = File(tmp.root, "libproot.so").apply { writeText("proot-fixture") }
+        val cfg = ProotStartConfig(
+            executable = exe,
+            loader = loader,
+            rootfs = pm.rootfsBase,
+            hostRoot = pm.rootDir,
+            bindings = launcher.defaultBindings(),
+        )
+        val args = launcher.buildArguments(cfg)
+        assertTrue(args.contains("--link2symlink"))
+        assertTrue("loader must not be passed as a bare -l argument", !args.contains("-l"))
+        var capturedEnv: Map<String, String>? = null
+        launcher.start(cfg) { _, env, _ ->
+            capturedEnv = env
+            FakeProcess(0, "")
+        }
+        assertEquals(loader.absolutePath, capturedEnv!!["PROOT_LOADER"])
+        launcher.stop()
     }
 
     @Test fun packagedLibprootFixtureIs16kbAlignedArm64Elf() {

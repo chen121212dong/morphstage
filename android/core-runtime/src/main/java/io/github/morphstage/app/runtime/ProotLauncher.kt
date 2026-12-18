@@ -1,14 +1,8 @@
 package io.github.morphstage.app.runtime
 
-import java.io.BufferedReader
 import java.io.File
 import java.io.InputStream
-import java.io.InputStreamReader
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 enum class ProotState { STOPPED, STARTING, RUNNING, STOPPING, FAILED }
 
@@ -72,7 +66,7 @@ class SignalDiagnostics(
                 val m1 = patterns[0].find(line)
                 if (m1 != null) {
                     val num = m1.groupValues[1].toIntOrNull()
-                    return num to (m1.groupValues[2].uppercase() .let { if (it.startsWith("SIG")) it else nameOf(num ?: 0) })
+                    return num to (m1.groupValues[2].uppercase().let { if (it.startsWith("SIG")) it else nameOf(num ?: 0) })
                 }
                 val m2 = patterns[1].find(line)
                 if (m2 != null) {
@@ -136,23 +130,29 @@ class ProotLauncher(
                 add(File(nativeLibraryDir, "libproot-loader.so"))
                 add(File(nativeLibraryDir, "libproot-loader-arm64.so"))
             }
-            add(File(partitions.rootfsBase, "usr/lib/ld-linux-aarch64.so.1"))
-            add(File(partitions.rootfsBase, "lib/ld-linux-aarch64.so.1"))
         }
         return candidates.firstOrNull { it.exists() }
     }
 
+    /**
+     * PRoot CLI flags are order-sensitive: options must precede the guest command.
+     * The custom loader is supplied via the PROOT_LOADER environment variable (see start()).
+     */
     fun buildArguments(config: ProotStartConfig): List<String> = buildList {
         add(config.executable.absolutePath)
-        if (config.loader != null) add("-L") else add("--link2symlink")
+        add("--link2symlink")
+        // The custom loader is provided via PROOT_LOADER in the environment; -l in
+        // termux/proot is an alias of --link2symlink and takes no path.
         for (binding in config.bindings) {
             // PRoot's -r is the rootfs root option, not read-only. All bindings use -b.
             // readOnly is carried as metadata for callers; PRoot 5.x has no per-binding ro flag.
             add("-b")
             add("${binding.hostPath.absolutePath}:${binding.guestPath}")
         }
-        if (config.workDir != null) add("-w")
-        if (config.workDir != null) add(config.workDir.absolutePath)
+        if (config.workDir != null) {
+            add("-w")
+            add(config.workDir.absolutePath)
+        }
         add("-r")
         add(config.rootfs.absolutePath)
         addAll(config.command)
@@ -192,6 +192,7 @@ class ProotLauncher(
         val env = buildMap {
             putAll(config.environment)
             put("PROOT_TMP_DIR", File(partitions.downloads, "tmp").apply { mkdirs() }.absolutePath)
+            config.loader?.let { put("PROOT_LOADER", it.absolutePath) }
             put("HOME", "/home/user")
             put("MORPHSTAGE_ROOTFS_DIR", "/runtime/rootfs-base")
             put("MORPHSTAGE_WORKSPACE_DIR", "/workspace")

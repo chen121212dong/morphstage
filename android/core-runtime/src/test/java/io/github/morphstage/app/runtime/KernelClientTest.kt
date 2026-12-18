@@ -164,6 +164,31 @@ class KernelClientTest {
         }
     }
 
+    @Test fun repeatedConnectDoesNotOpenParallelWebSockets() {
+        val frame = "{\"id\":\"evt1\",\"type\":\"kernel.status\",\"timestamp\":1700000000000,\"payload\":{}}"
+        TestWebSocketServer(frame).use { server ->
+            val client = newClient(server.port)
+            val connectedLatch = CountDownLatch(1)
+            client.addStateListener { if (it == KernelConnectionState.CONNECTED) connectedLatch.countDown() }
+            client.connect()
+            client.connect()
+            client.connect()
+            assertTrue(connectedLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(150)
+            assertEquals(1, server.handshakeCount.get())
+            assertTrue(client.isConnected())
+            client.close()
+        }
+    }
+
+    @Test fun connectGuardPreventsReconnectAfterClose() {
+        val client = newClient(1)
+        client.close()
+        client.connect()
+        assertFalse(client.isConnected())
+        assertEquals(0, client.reconnectAttemptCount())
+    }
+
     @Test fun rejectsNonHexTokenAndNonLoopbackUrl() {
         val badToken = runCatching { KernelClient("http://127.0.0.1:1", "not-a-token") }.exceptionOrNull()
         assertTrue(badToken is IllegalArgumentException)

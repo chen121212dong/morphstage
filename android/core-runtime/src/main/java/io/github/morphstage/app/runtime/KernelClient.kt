@@ -96,6 +96,8 @@ class KernelClient(
     private val receivedIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private val connected = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val connecting = AtomicBoolean(false)
+    private val reconnectScheduled = AtomicBoolean(false)
     private val reconnectAttempts = AtomicInteger(0)
     private val reconnectCounter = AtomicInteger(0)
     @Volatile private var socket: WebSocket? = null
@@ -236,41 +238,56 @@ class KernelClient(
      */
     fun connect() {
         if (closed.get()) return
+        if (connected.get() || connecting.get()) return
+        if (!connecting.compareAndSet(false, true)) return
         emitState(KernelConnectionState.CONNECTING)
         val request = Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer $token")
             .build()
-        socket = webSocketClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                connected.set(true)
-                reconnectAttempts.set(0)
-                emitState(KernelConnectionState.CONNECTED)
-                logger?.info("kernel-ws", "WebSocket connected")
-            }
+        try {
+            socket = webSocketClient.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    connecting.set(false)
+                    reconnectScheduled.set(false)
+                    connected.set(true)
+                    reconnectAttempts.set(0)
+                    emitState(KernelConnectionState.CONNECTED)
+                    logger?.info("kernel-ws", "WebSocket connected")
+                }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleIncoming(text)
-            }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    handleIncoming(text)
+                }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-            }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                connected.set(false)
-                scheduleReconnect("closed:$code")
-            }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    connecting.set(false)
+                    connected.set(false)
+                    scheduleReconnect("closed:$code")
+                }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                connected.set(false)
-                logger?.warn("kernel-ws", "WebSocket failure", mapOf(
-                    "error" to (t.message ?: t.javaClass.simpleName),
-                    "status" to (response?.code ?: 0),
-                ))
-                scheduleReconnect("failure:${t.javaClass.simpleName}")
-            }
-        })
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    connecting.set(false)
+                    connected.set(false)
+                    logger?.warn("kernel-ws", "WebSocket failure", mapOf(
+                        "error" to (t.message ?: t.javaClass.simpleName),
+                        "status" to (response?.code ?: 0),
+                    ))
+                    scheduleReconnect("failure:${t.javaClass.simpleName}")
+                }
+            })
+        } catch (t: Throwable) {
+            connecting.set(false)
+            connected.set(false)
+            logger?.warn("kernel-ws", "WebSocket creation failed", mapOf(
+                "error" to (t.message ?: t.javaClass.simpleName),
+            ))
+            scheduleReconnect("create:${t.javaClass.simpleName}")
+        }
     }
 
     fun sendPing() {
@@ -286,6 +303,8 @@ class KernelClient(
     fun close() {
         closed.set(true)
         connected.set(false)
+        connecting.set(false)
+        reconnectScheduled.set(false)
         socket?.close(1000, "client shutdown")
         socket = null
         emitState(KernelConnectionState.DISCONNECTED)
@@ -293,11 +312,13 @@ class KernelClient(
 
     private fun scheduleReconnect(reason: String) {
         if (closed.get()) return
+        if (!reconnectScheduled.compareAndSet(false, true)) return
         val attempt = reconnectAttempts.incrementAndGet()
         emitState(KernelConnectionState.RECONNECTING)
         val delay = (reconnectBaseDelayMs * (1L shl minOf(attempt - 1, 5))).coerceAtMost(reconnectMaxDelayMs)
         logger?.info("kernel-ws", "Scheduling WebSocket reconnect", mapOf("attempt" to attempt, "delayMs" to delay, "reason" to reason))
         scheduler(delay) {
+            reconnectScheduled.set(false)
             if (!closed.get()) connect()
         }
     }

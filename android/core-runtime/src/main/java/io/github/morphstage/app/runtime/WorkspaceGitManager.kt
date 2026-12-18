@@ -69,9 +69,18 @@ class WorkspaceGitManager(
         if (!gitDir.exists()) return GitStatusSummary(false, "", null, true, emptyList())
         val branch = runGit(listOf("rev-parse", "--abbrev-ref", "HEAD")).stdout.trim().ifEmpty { "main" }
         val head = getHeadCommit()
-        val porcelain = runGit(listOf("status", "--porcelain")).stdout
-        val changed = porcelain.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        return GitStatusSummary(true, branch, head, changed.isEmpty(), changed)
+        val porcelain = runGit(listOf("status", "--porcelain"))
+        val rawLines = porcelain.stdout.lines().map { it.trimEnd('\r') }.filter { it.isNotEmpty() }
+        val changed = rawLines.map { it.trim() }
+        // Only entries under the managed roots count as workspace dirt; other files are ignored.
+        val managedDirty = rawLines.any { line ->
+            if (line.length < 4) return@any false
+            // Porcelain v1 format is "XY PATH" (plus " -> NEW" for renames/copies); preserve
+            // the path columns before trimming so tracked modifications/deletions are caught.
+            val path = line.substring(3).substringAfter(" -> ").trim().trim('"')
+            path == ".gitignore" || path.startsWith("plugins/") || path.startsWith("shell/")
+        }
+        return GitStatusSummary(true, branch, head, !managedDirty, changed)
     }
 
     fun log(limit: Int = 20): List<KernelCommitEntry> {

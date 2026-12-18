@@ -71,6 +71,29 @@ class WorkspaceGitManagerTest {
         assertTrue(git.status().clean)
     }
 
+    @Test fun gitStatusTreatsTrackedModificationAndStagedChangeAsDirty() {
+        val (pm, _, git) = setup()
+        git.ensureInitialized()
+        File(pm.plugins, "a.js").writeText("v1")
+        File(pm.plugins, "b.js").writeText("v1")
+        File(pm.shell, "c.js").writeText("v1")
+        git.autoCommit("v1")
+
+        File(pm.plugins, "a.js").writeText("v2")
+        assertFalse("unstaged tracked modification must be dirty", git.status().clean)
+        git.autoCommit("v2")
+        assertTrue(git.status().clean)
+
+        File(pm.plugins, "b.js").writeText("v2")
+        assertEquals(0, git.runGit(listOf("add", "--", "plugins/b.js")).exitCode)
+        assertFalse("staged tracked modification must be dirty", git.status().clean)
+        git.autoCommit("v3")
+        assertTrue(git.status().clean)
+
+        File(pm.shell, "c.js").delete()
+        assertFalse("tracked deletion must be dirty", git.status().clean)
+    }
+
     @Test fun guardRejectsPathsOutsideManagedWorkspace() {
         val (pm, _, git) = setup()
         git.ensureInitialized()

@@ -191,6 +191,57 @@ class RootfsManagerTest {
         return gz.toByteArray()
     }
 
+    private fun paxRecord(key: String, value: String): String {
+        val body = " $key=$value\n"
+        var len = body.length + 1
+        while (true) {
+            val candidate = "$len$body"
+            if (candidate.length == len) return candidate
+            len = candidate.length
+        }
+    }
+
+    private fun makeTarGzWithPaxPath(paxPath: String, fallbackName: String, content: String): ByteArray {
+        val tarBytes = ByteArrayOutputStream()
+        fun writeEntry(name: String, modeOctal: String, typeFlag: Char, data: ByteArray) {
+            val header = ByteArray(512)
+            name.toByteArray(Charsets.UTF_8).copyInto(header, 0, 0, minOf(name.length, 100))
+            modeOctal.padStart(7, '0').toByteArray().copyInto(header, 100)
+            "0000000".toByteArray().copyInto(header, 108)
+            "0000000".toByteArray().copyInto(header, 116)
+            data.size.toString(8).padStart(11, '0').toByteArray().copyInto(header, 124)
+            "00000000000".toByteArray().copyInto(header, 136)
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = typeFlag.code.toByte()
+            "ustar\u000000".toByteArray().copyInto(header, 257)
+            tarBytes.write(header)
+            tarBytes.write(data)
+            val pad = (512 - (data.size % 512)) % 512
+            if (pad > 0) tarBytes.write(ByteArray(pad))
+        }
+        writeEntry("PaxHeaders.0/entry", "0000644", 'x', paxRecord("path", paxPath).toByteArray())
+        writeEntry(fallbackName, "0000755", '0', content.toByteArray())
+        writeEntry("lib/ld-linux-aarch64.so.1", "0000755", '0', "glibc-loader".toByteArray())
+        tarBytes.write(ByteArray(1024))
+        val gz = ByteArrayOutputStream()
+        GZIPOutputStream(gz).use { it.write(tarBytes.toByteArray()) }
+        return gz.toByteArray()
+    }
+
+    @Test fun appliesPaxPathRecordsForLongEntryNames() {
+        val longPath = "usr/lib/aarch64-linux-gnu/" + "nested/".repeat(12) + "liblong.so"
+        val archive = makeTarGzWithPaxPath(longPath, "placeholder-name", "long-name-content")
+        TestHttpServer { TestHttpResponse(body = archive) }.use { server ->
+            val mgr = RootfsManager(pm, logger, listOf(server.url("/rootfs.tar.gz")), sha256(archive))
+            mgr.downloadAndActivate()
+            val extracted = File(pm.rootfsBase, longPath)
+            assertTrue("PAX path must be honored: $longPath", extracted.exists())
+            assertEquals("long-name-content", extracted.readText())
+            assertTrue(extracted.canExecute())
+            assertFalse(File(pm.rootfsBase, "placeholder-name").exists())
+        }
+    }
+
     @Test fun extractsTarGzPreservingExecutableBitAndSkippingPaxHeaders() {
         val archive = makeTarGzWithPaxAndExec()
         TestHttpServer { TestHttpResponse(body = archive) }.use { server ->

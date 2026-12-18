@@ -100,12 +100,14 @@ class TestWebSocketServer(private val frameToSend: String) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int get() = server.localPort
     val requestLine = java.util.concurrent.atomic.AtomicReference<String>()
+    val handshakeCount = java.util.concurrent.atomic.AtomicInteger(0)
     val headers = java.util.concurrent.ConcurrentHashMap<String, String>()
     val clientFrames = CopyOnWriteArrayList<String>()
 
     private val thread = Thread {
         try {
             val socket = server.accept()
+            handshakeCount.incrementAndGet()
             socket.use { s ->
                 val input = BufferedInputStream(s.getInputStream())
                 val line = readLine(input) ?: return@use

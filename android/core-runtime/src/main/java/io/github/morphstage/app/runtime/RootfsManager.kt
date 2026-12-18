@@ -27,6 +27,8 @@ data class RootfsActivationResult(
     val resumedFromBytes: Long = 0L,
 )
 
+private const val MAX_METADATA_BYTES = 1024L * 1024L
+
 /**
  * Downloads a glibc arm64 rootfs shell archive with mirror fallback and HTTP Range resume,
  * verifies SHA-256, rejects musl/Alpine archives, and only then atomically activates it.
@@ -258,6 +260,11 @@ class RootfsManager(
     private fun extractTar(input: InputStream, dest: File) {
         input.use { stream ->
             val header = ByteArray(512)
+            var pendingLongName: String? = null
+            var pendingLongLink: String? = null
+            var pendingPaxPath: String? = null
+            var pendingPaxLink: String? = null
+
             while (true) {
                 val read = readFully(stream, header)
                 if (read <= 0) break
@@ -266,54 +273,139 @@ class RootfsManager(
 
                 val name = cString(header, 0, 100)
                 val prefix = cString(header, 345, 155)
-                val fullName = if (prefix.isEmpty()) name else "$prefix/$name"
+                val rawFullName = if (prefix.isEmpty()) name else "$prefix/$name"
                 val mode = parseOctal(header, 100, 8)
                 val size = parseOctal(header, 124, 12)
                 val typeFlag = header[156].toInt().toChar()
 
-                // Skip PAX extended metadata headers ('x', 'g') and GNU long metadata ('L', 'K')
-                if (typeFlag == 'x' || typeFlag == 'g' || typeFlag == 'L' || typeFlag == 'K') {
-                    skipFully(stream, size + ((512 - (size % 512)) % 512))
+                // GNU long path/link headers ('L'/'K') and PAX extended headers ('x'/'g').
+                if (typeFlag == 'L' || typeFlag == 'K' || typeFlag == 'x' || typeFlag == 'g') {
+                    val payload = readEntryBytes(stream, size, rawFullName)
+                    if (typeFlag == 'L') {
+                        pendingLongName = payload.toString(Charsets.UTF_8).trimEnd('\u0000')
+                    } else if (typeFlag == 'K') {
+                        pendingLongLink = payload.toString(Charsets.UTF_8).trimEnd('\u0000')
+                    } else if (typeFlag == 'x') {
+                        val pax = parsePaxRecords(payload)
+                        pax["path"]?.let { pendingPaxPath = it }
+                        pax["linkpath"]?.let { pendingPaxLink = it }
+                    } // 'g' is global metadata: ignore for Stage 0 extraction
+                    skipFully(stream, paddingFor(size))
                     continue
                 }
 
+                val fullName = pendingPaxPath ?: pendingLongName ?: rawFullName
+                pendingLongName = null
+                pendingPaxPath = null
                 checkForbiddenPath(fullName)
                 val target = safeTarget(dest, fullName)
                 val isDirectory = typeFlag == '5' || fullName.endsWith("/")
 
                 if (isDirectory) {
                     target.mkdirs()
+                    applyMode(target, mode, isDirectory = true)
+                    pendingLongLink = null
+                    pendingPaxLink = null
                 } else if (typeFlag == '2') {
-                    val link = cString(header, 157, 100)
+                    val link = pendingPaxLink ?: pendingLongLink ?: cString(header, 157, 100)
+                    pendingLongLink = null
+                    pendingPaxLink = null
                     target.parentFile?.mkdirs()
-                    runCatching { java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath()) }.getOrNull()
-                } else if (typeFlag == '1') {
-                    val linkName = cString(header, 157, 100)
-                    val linkTarget = safeTarget(dest, linkName)
-                    target.parentFile?.mkdirs()
-                    runCatching { java.nio.file.Files.createLink(target.toPath(), linkTarget.toPath()) }.getOrNull()
-                } else if (typeFlag == '0' || typeFlag == '\u0000') {
-                    target.parentFile?.mkdirs()
-                    target.outputStream().buffered().use { out ->
-                        var remaining = size
-                        val buffer = ByteArray(64 * 1024)
-                        while (remaining > 0) {
-                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                            val n = stream.read(buffer, 0, toRead)
-                            if (n < 0) throw IOException("Truncated tar entry: $fullName")
-                            out.write(buffer, 0, n)
-                            remaining -= n
+                    // Symlinks inside a rootfs commonly point outside the extraction dir
+                    // (absolute guest paths such as /usr/lib/...). Keep the link text literal;
+                    // safeTarget() is intentionally NOT applied to symlink targets.
+                    runCatching {
+                        if (!target.exists()) {
+                            java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath())
                         }
-                    }
-                    if ((mode and 0b001_001_001L) != 0L) {
-                        target.setExecutable(true, false)
-                    }
+                    }.getOrNull()
+                } else if (typeFlag == '1') {
+                    val linkName = pendingPaxLink ?: pendingLongLink ?: cString(header, 157, 100)
+                    pendingLongLink = null
+                    pendingPaxLink = null
+                    target.parentFile?.mkdirs()
+                    runCatching {
+                        val linkTarget = safeTarget(dest, linkName)
+                        if (!target.exists() && linkTarget.exists()) {
+                            java.nio.file.Files.createLink(target.toPath(), linkTarget.toPath())
+                        }
+                    }.getOrNull()
+                } else if (typeFlag == '0' || typeFlag == '\u0000') {
+                    pendingLongLink = null
+                    pendingPaxLink = null
+                    target.parentFile?.mkdirs()
+                    writeEntryBytes(stream, size, fullName, target)
+                    applyMode(target, mode, isDirectory = false)
+                } else {
+                    // Unknown entry types are skipped including their data payload so the
+                    // following 512-byte header stays aligned.
+                    skipFully(stream, size)
+                    pendingLongLink = null
+                    pendingPaxLink = null
                 }
                 // Skip padding to 512-byte boundary.
-                val pad = (512 - (size % 512)) % 512
-                skipFully(stream, pad)
+                skipFully(stream, paddingFor(size))
             }
         }
+    }
+
+    private fun paddingFor(size: Long): Long = (512 - (size % 512)) % 512
+
+    private fun readEntryBytes(stream: InputStream, size: Long, entryName: String): ByteArray {
+        if (size < 0 || size > MAX_METADATA_BYTES) throw IOException("Tar metadata entry too large: $entryName")
+        val data = ByteArray(size.toInt())
+        var off = 0
+        while (off < data.size) {
+            val n = stream.read(data, off, data.size - off)
+            if (n < 0) throw IOException("Truncated tar entry: $entryName")
+            off += n
+        }
+        return data
+    }
+
+    private fun writeEntryBytes(stream: InputStream, size: Long, entryName: String, target: File) {
+        target.outputStream().buffered().use { out ->
+            var remaining = size
+            val buffer = ByteArray(64 * 1024)
+            while (remaining > 0) {
+                val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                val n = stream.read(buffer, 0, toRead)
+                if (n < 0) throw IOException("Truncated tar entry: $entryName")
+                out.write(buffer, 0, n)
+                remaining -= n
+            }
+        }
+    }
+
+    private fun applyMode(target: File, mode: Long, isDirectory: Boolean) {
+        // POSIX mode bits: 0o755 etc. JVM File exposes only the owner-execute bit.
+        // On Android, os.Chmod via java.io.File is best-effort; executable bit is what matters.
+        if (target.exists()) {
+            if ((mode and 0b001_001_001L) != 0L) {
+                target.setExecutable(true, false)
+            }
+            if (isDirectory && (mode and 0b111_111_111L) != 0L) {
+                target.setReadable(true, false)
+            }
+        }
+    }
+
+    /** Parses a PAX extended header: "<len> <key>=<value>\n". */
+    private fun parsePaxRecords(data: ByteArray): Map<String, String> {
+        val result = HashMap<String, String>()
+        var pos = 0
+        while (pos < data.size) {
+            var space = pos
+            while (space < data.size && data[space] != ' '.code.toByte()) space++
+            if (space >= data.size) break
+            val len = String(data, pos, space - pos, Charsets.UTF_8).toIntOrNull() ?: break
+            if (len <= (space - pos + 1) || pos + len > data.size) break
+            val record = String(data, space + 1, pos + len - (space + 1), Charsets.UTF_8).trimEnd('\n')
+            val eq = record.indexOf('=')
+            if (eq > 0) result[record.substring(0, eq)] = record.substring(eq + 1)
+            pos += len
+        }
+        return result
     }
 
     private fun skipFully(stream: InputStream, bytesToSkip: Long) {
