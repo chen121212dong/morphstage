@@ -29,13 +29,21 @@ class StoragePartitionManager(rootDir: File) {
     val data: File = File(this.rootDir, "data")
     val homeUser: File = File(this.rootDir, "home/user")
     val diagnostics: File = File(this.rootDir, "diagnostics")
+    val runtime: File = File(this.rootDir, "runtime")
+    val runtimeKernel: File = File(runtime, "kernel")
+    val runtimePluginsBuiltin: File = File(runtime, "plugins-builtin")
+    /** Empty directory exposed to the guest at /runtime/rootfs-base for the kernel's partition check. */
+    val runtimeRootfsMount: File = File(runtime, "rootfs-base")
 
     init {
         assertPhysicalSeparation()
     }
 
     fun ensureAllDirectories() {
-        listOf(rootfsBase, downloads, workspace, plugins, shell, data, homeUser, diagnostics).forEach {
+        listOf(
+            rootfsBase, downloads, workspace, plugins, shell, data, homeUser, diagnostics,
+            runtime, runtimeRootfsMount,
+        ).forEach {
             if (!it.exists() && !it.mkdirs() && !it.isDirectory) {
                 throw IllegalStateException("Unable to create partition directory: ${it.absolutePath}")
             }
@@ -137,6 +145,8 @@ class StoragePartitionManager(rootDir: File) {
     fun isInsideWorkspace(target: File): Boolean = isWithinOrEqual(target.absoluteFile, workspace.absoluteFile)
 
     fun isInsideRootfs(target: File): Boolean = isWithinOrEqual(target.absoluteFile, rootfsBase.absoluteFile)
+
+    fun isInsideRuntime(target: File): Boolean = isWithinOrEqual(target.absoluteFile, runtime.absoluteFile)
 
     companion object {
         private val SENSITIVE_HOME_SEGMENTS = setOf(

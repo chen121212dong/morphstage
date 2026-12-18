@@ -16,6 +16,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,8 +40,17 @@ fun RescuePanel(
     onRestartProot: () -> String,
     onRollback: () -> String,
     onExport: () -> java.io.File,
+    bootMessage: String? = null,
+    bootError: String? = null,
+    bootReady: Boolean = false,
+    onRetryBoot: () -> Unit = {},
 ) {
-    var expanded by remember { mutableStateOf(true) }
+    // Only automatically open the rescue panel when boot failed; a successful boot stays full-screen.
+    var expanded by remember { mutableStateOf(bootError != null) }
+    LaunchedEffect(bootError, bootReady) {
+        if (bootError != null) expanded = true
+        else if (bootReady) expanded = false
+    }
     var statusLine by remember { mutableStateOf("原生急救面板就绪（白屏可用）") }
     var diagnostics by remember { mutableStateOf(actions.diagnosticsText()) }
     var metrics by remember { mutableStateOf(actions.metricsText()) }
@@ -60,6 +70,12 @@ fun RescuePanel(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text("MorphStage 原生急救", color = Color.White)
+                    if (bootError != null) {
+                        Text("启动失败：$bootError", color = Color(0xFFFF9E9E))
+                        Button(onClick = onRetryBoot) { Text("重试启动") }
+                    } else if (bootMessage != null) {
+                        Text(bootMessage, color = Color(0xFFB8E0FF))
+                    }
                     Text(statusLine, color = Color(0xFFB8E0FF))
                     Text(actions.automationStatusLine(), color = Color(0xFF9BD4A0))
 

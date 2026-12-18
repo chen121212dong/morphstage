@@ -200,7 +200,7 @@ CPPFLAGS="-DARG_MAX=131072 -DVERSION=\\\"${PROOT_VERSION}\\\" -I${WORK_DIR}/pref
 CFLAGS="-O2 -fPIE -I${WORK_DIR}/prefix/include -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion" \
 LDFLAGS="-pie -L${WORK_DIR}/prefix/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,noexecstack" \
 LOADER_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
-  make -f GNUmakefile -j"$(nproc)" V=1 proot
+  make -f GNUmakefile -j"$(nproc)" proot
 
 cp -f proot "${OUT_DIR}/libproot.so"
 cp -f loader/loader "${OUT_DIR}/libproot-loader.so"

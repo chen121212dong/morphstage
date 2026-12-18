@@ -138,8 +138,9 @@ jobs:
           chmod +x scripts/build_proot_arm64.sh scripts/fetch_proot_arm64.sh
           if ! ANDROID_NDK_HOME="${NDK_DIR}" ./scripts/build_proot_arm64.sh --out dist-proot-arm64 > /tmp/proot-build.log 2>&1; then
             cat /tmp/proot-build.log
-            TAIL="$(tail -n 20 /tmp/proot-build.log | tr '\n' ' ' | sed 's/%/%25/g')"
-            echo "::error title=PRoot cross-compile failed::${TAIL}"
+            ERRS="$(grep -iE 'error:|undefined|failed|fatal|cannot|FAIL|ERROR' /tmp/proot-build.log | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g')"
+            TAIL="$(tail -n 10 /tmp/proot-build.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=PRoot cross-compile failed::${ERRS} || TAIL: ${TAIL}"
             exit 1
           fi
           cat /tmp/proot-build.log

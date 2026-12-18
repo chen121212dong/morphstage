@@ -17,6 +17,9 @@ class MainActivityLaunchTest {
         val app = activity.application as MorphStageApplication
         assertNotNull(app.runtime)
         assertNotNull(app.automation)
+        assertNotNull(app.kernelClient)
+        assertNotNull(app.runtime.kernelToken)
+        org.junit.Assert.assertEquals(app.runtime.kernelToken, app.kernelClient.token)
         assertFalse(app.automation.isEnabled)
         controller.pause().stop().destroy()
     }

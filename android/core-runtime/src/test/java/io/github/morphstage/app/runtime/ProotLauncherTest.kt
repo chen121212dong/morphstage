@@ -153,9 +153,7 @@ class ProotLauncherTest {
         assertEquals(0x7f, bytes[0].toInt() and 0xff)
         assertEquals('E'.code, bytes[1].toInt())
         assertEquals(183, (bytes[18].toInt() and 0xff) or ((bytes[19].toInt() and 0xff) shl 8))
-        val phoff = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(32)
-        val align = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(phoff.toInt() + 48)
-        assertTrue("p_align must be >= 16384, got $align", align >= 16384 && align % 16384L == 0L)
+        assertLoadSegments16kbAligned(bytes)
     }
 
     @Test fun packagedLoaderFixtureIsAlso16kbAlignedArm64Elf() {
@@ -167,8 +165,25 @@ class ProotLauncherTest {
         val bytes = file!!.readBytes()
         assertEquals(0x7f, bytes[0].toInt() and 0xff)
         assertEquals(183, (bytes[18].toInt() and 0xff) or ((bytes[19].toInt() and 0xff) shl 8))
-        val phoff = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(32)
-        val align = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(phoff.toInt() + 48)
-        assertTrue(align >= 16384 && align % 16384L == 0L)
+        assertLoadSegments16kbAligned(bytes)
+    }
+
+    /** Real NDK PIE ELF starts with PT_PHDR (p_align 8); only PT_LOAD segments need 16 KB. */
+    private fun assertLoadSegments16kbAligned(bytes: ByteArray) {
+        val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val phoff = buffer.getLong(32).toInt()
+        val phentsize = buffer.getShort(54).toInt() and 0xffff
+        val phnum = buffer.getShort(56).toInt() and 0xffff
+        var loadCount = 0
+        for (i in 0 until phnum) {
+            val base = phoff + i * phentsize
+            val pType = buffer.getInt(base)
+            val pAlign = buffer.getLong(base + 48)
+            if (pType == 1) {
+                loadCount++
+                assertTrue("PT_LOAD p_align must be >= 16384, got $pAlign", pAlign >= 16384 && pAlign % 16384L == 0L)
+            }
+        }
+        assertTrue("ELF must contain at least one PT_LOAD segment", loadCount > 0)
     }
 }

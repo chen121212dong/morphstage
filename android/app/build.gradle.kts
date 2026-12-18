@@ -39,6 +39,12 @@ android {
         compose = true
     }
 
+    sourceSets {
+        getByName("main").assets.srcDir(
+            layout.buildDirectory.dir("generated/morphstageRuntimeAssets").get().asFile
+        )
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -80,4 +86,63 @@ dependencies {
     testImplementation(platform(libs.compose.bom))
     testImplementation(libs.compose.ui.test.junit4)
     debugImplementation(libs.compose.ui.test.manifest)
+}
+
+/**
+ * Packages /linux-kernel, the built-in main stage and the rootfs manifest into generated APK
+ * assets. Nothing is committed twice: the output lives under build/generated.
+ */
+val syncMorphstageRuntimeAssets by tasks.registering {
+    group = "morphstage"
+    description = "Sync kernel, default-stage and rootfs manifest into generated APK assets"
+    val repoRoot = rootProject.projectDir.parentFile
+    val outDir = layout.buildDirectory.dir("generated/morphstageRuntimeAssets/morphstage-runtime")
+    val bundleScript = File(repoRoot, "scripts/bundle_kernel_assets.mjs")
+    inputs.dir(File(repoRoot, "linux-kernel/src"))
+    inputs.file(File(repoRoot, "linux-kernel/package.json"))
+    inputs.dir(File(repoRoot, "plugins-builtin/default-stage"))
+    inputs.file(File(repoRoot, "scripts/rootfs-manifest.json"))
+    if (bundleScript.exists()) inputs.file(bundleScript)
+    outputs.dir(outDir)
+    doLast {
+        val out = outDir.get().asFile
+        if (out.exists()) out.deleteRecursively()
+        out.mkdirs()
+        if (bundleScript.exists()) {
+            try {
+                val process = ProcessBuilder("node", bundleScript.absolutePath, "--out", out.absolutePath)
+                    .directory(repoRoot)
+                    .redirectErrorStream(true)
+                    .start()
+                val log = process.inputStream.bufferedReader().readText()
+                val exit = process.waitFor()
+                if (exit != 0) {
+                    logger.warn("bundle_kernel_assets.mjs failed ($exit); using raw TypeScript fallback: $log")
+                }
+            } catch (t: Throwable) {
+                logger.warn("bundle_kernel_assets.mjs unavailable (${t.message}); using raw TypeScript fallback")
+            }
+        }
+        if (!File(out, "kernel/index.js").exists() ||
+            !File(out, "plugins-builtin/default-stage/index.html").exists()
+        ) {
+            // Clean any partial bundler output before writing the fallback tree.
+            File(out, "kernel").deleteRecursively()
+            File(out, "plugins-builtin").deleteRecursively()
+            // Fallback when the bundler is absent: copy the raw TypeScript tree (Node 24 runs it directly).
+            File(repoRoot, "linux-kernel/src").copyRecursively(File(out, "kernel/src"), overwrite = true)
+            File(repoRoot, "linux-kernel/package.json").copyTo(File(out, "kernel/package.json"), overwrite = true)
+            File(repoRoot, "plugins-builtin/default-stage").copyRecursively(
+                File(out, "plugins-builtin/default-stage"), overwrite = true
+            )
+        }
+        // Always pin the repository manifest into the generated asset tree.
+        File(repoRoot, "scripts/rootfs-manifest.json").copyTo(
+            File(out, "rootfs-manifest.json"), overwrite = true
+        )
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncMorphstageRuntimeAssets)
 }

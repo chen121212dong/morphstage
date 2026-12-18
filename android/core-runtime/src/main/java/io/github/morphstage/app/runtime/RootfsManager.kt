@@ -12,6 +12,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
+import java.io.OutputStream
 
 class RootfsDownloadException(message: String, cause: Throwable? = null) : IOException(message, cause)
 class MuslRootfsException(message: String) : IOException(message)
@@ -26,6 +27,11 @@ data class RootfsActivationResult(
     val swap: RootfsSwapResult,
     val resumedFromBytes: Long = 0L,
 )
+
+/** Download/verify/activate contract so the bootstrapper can be tested without network. */
+fun interface RootfsProvider {
+    fun downloadAndActivate(): RootfsActivationResult
+}
 
 private const val MAX_METADATA_BYTES = 1024L * 1024L
 
@@ -44,7 +50,8 @@ class RootfsManager(
     private val readTimeoutMs: Int = 30_000,
     private val maxAttemptsPerMirror: Int = 2,
     private val headerProvider: () -> Map<String, String> = { emptyMap() },
-) {
+    private val onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+) : RootfsProvider {
     private val expected = expectedSha256.trim().lowercase(Locale.ROOT)
 
     init {
@@ -76,7 +83,7 @@ class RootfsManager(
      * an existing rootfs-base.
      */
     @Synchronized
-    fun downloadAndActivate(): RootfsActivationResult {
+    override fun downloadAndActivate(): RootfsActivationResult {
         partitions.ensureAllDirectories()
         val part = partFile()
         var lastError: Throwable? = null
@@ -152,15 +159,23 @@ class RootfsManager(
                         throw IOException("Invalid Content-Range for resume: $contentRange (expected start $existing)")
                     }
                     resumedFrom = existing
+                    val total = Regex("/(\\d+)$").find(contentRange)?.groupValues?.get(1)?.toLongOrNull()
+                        ?: connection.contentLengthLong.takeIf { it > 0 }?.let { it + existing }
+                        ?: 0L
                     connection.inputStream.use { input ->
-                        FileOutputStream(part, true).buffered().use { out -> input.copyTo(out) }
+                        FileOutputStream(part, true).buffered().use { out ->
+                            copyWithProgress(input, out, existing, total)
+                        }
                     }
                 }
                 HttpURLConnection.HTTP_OK -> {
                     // Server ignored Range (or no Range was sent): restart from byte zero.
                     resumedFrom = 0
+                    val total = connection.contentLengthLong.takeIf { it > 0 } ?: 0L
                     connection.inputStream.use { input ->
-                        FileOutputStream(part, false).buffered().use { out -> input.copyTo(out) }
+                        FileOutputStream(part, false).buffered().use { out ->
+                            copyWithProgress(input, out, 0L, total)
+                        }
                     }
                 }
                 416 -> {
@@ -175,6 +190,26 @@ class RootfsManager(
         }
         if (!part.exists() || part.length() == 0L) throw IOException("Empty rootfs response from $mirror")
         return DownloadResult(part, expected, mirror, resumedFrom)
+    }
+
+    private fun copyWithProgress(input: InputStream, out: OutputStream, already: Long, total: Long) {
+        val buffer = ByteArray(64 * 1024)
+        var copied = already
+        var lastReported = already
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            if (n == 0) continue
+            out.write(buffer, 0, n)
+            copied += n
+            if (onProgress != null && copied - lastReported >= 256L * 1024L) {
+                onProgress?.invoke(copied, total)
+                lastReported = copied
+            }
+        }
+        if (copied != lastReported) {
+            onProgress?.invoke(copied, total)
+        }
     }
 
     private fun activateVerifiedArchive(result: DownloadResult): RootfsActivationResult {
@@ -443,13 +478,35 @@ class RootfsManager(
     }
 
     private fun validateGlibcArm64(root: File) {
-        val forbidden = root.walkTopDown().firstOrNull {
-            it.name.lowercase(Locale.ROOT).startsWith("ld-musl-") || it.name == "alpine-release"
+        var forbiddenName: String? = null
+        var loaderName: String? = null
+        // Files.walk does not follow symlinks by default: guest-absolute links such as
+        // /lib64/ld-linux-aarch64.so.1 must not escape the staging directory on the host.
+        val paths = java.nio.file.Files.walk(root.toPath())
+        try {
+            paths.forEach { path ->
+                val name = path.fileName?.toString() ?: return@forEach
+                val lower = name.lowercase(Locale.ROOT)
+                if (lower.startsWith("ld-musl-") || lower == "alpine-release") {
+                    forbiddenName = name
+                }
+                val regular = java.nio.file.Files.isRegularFile(
+                    path, java.nio.file.LinkOption.NOFOLLOW_LINKS,
+                )
+                if (regular && (name.startsWith("ld-linux-aarch64") ||
+                        Regex("^ld-2\\.\\d+\\.so$").matches(name))) {
+                    loaderName = name
+                }
+            }
+        } finally {
+            paths.close()
         }
-        if (forbidden != null) throw MuslRootfsException("Refusing musl/Alpine rootfs: ${forbidden.name}")
-        val loader = root.walkTopDown().firstOrNull {
-            it.isFile && it.name.startsWith("ld-linux-aarch64")
-        } ?: throw RootfsVerificationException("Rootfs is not a glibc arm64 rootfs (no ld-linux-aarch64 loader)")
-        logger.debug("rootfs", "glibc loader located", mapOf("loader" to loader.relativeTo(root).path))
+        if (forbiddenName != null) throw MuslRootfsException("Refusing musl/Alpine rootfs: $forbiddenName")
+        val loader = loaderName ?: throw RootfsVerificationException(
+            "Rootfs is not a glibc arm64 rootfs (no ld-linux-aarch64 loader)"
+        )
+        // `ld-linux-aarch64.so.1` is commonly a symlink (relative or absolute guest path), so
+        // accept an existing entry or the real versioned loader file under multiarch dirs.
+        logger.debug("rootfs", "glibc loader located", mapOf("loader" to loader))
     }
 }

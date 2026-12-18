@@ -13,7 +13,7 @@ data class ProotStartConfig(
     val rootfs: File,
     val hostRoot: File,
     val bindings: List<MountBinding>,
-    val command: List<String> = listOf("/usr/bin/env", "PROOT_NO_SECCOMP=1", "/usr/bin/node", "/workspace/kernel/src/index.ts"),
+    val command: List<String> = listOf("/usr/bin/env", "PROOT_NO_SECCOMP=1", "/usr/bin/node", "/runtime/kernel/index.js"),
     val environment: Map<String, String> = emptyMap(),
     val workDir: File? = null,
 )
@@ -122,7 +122,9 @@ class ProotLauncher(
             }
             add(File(partitions.rootfsBase, "usr/bin/proot"))
         }
-        return candidates.firstOrNull { it.exists() }
+        // An Android package lib directory normally contains other shared libraries too;
+        // never mistake a loader or unrelated library for the PRoot executable.
+        return candidates.firstOrNull { it.exists() && it.isFile }
     }
 
     fun locateLoader(nativeLibraryDir: File?): File? {
@@ -132,8 +134,14 @@ class ProotLauncher(
                 add(File(nativeLibraryDir, "libproot-loader-arm64.so"))
             }
         }
-        return candidates.firstOrNull { it.exists() }
+        return candidates.firstOrNull { it.exists() && it.isFile }
     }
+
+    /**
+     * Android 10+ only allows exec from the app's native library dir. `useLegacyPackaging`
+     * extracts packaged jniLibs there at install time, so this is the only valid PRoot path
+     * for targetSdk 29+. If a future APK ships binaries differently, copy them there first.
+     */
 
     /**
      * PRoot CLI flags are order-sensitive: options must precede the guest command.
@@ -150,13 +158,33 @@ class ProotLauncher(
             add("-b")
             add("${binding.hostPath.absolutePath}:${binding.guestPath}")
         }
-        if (config.workDir != null) {
+        val guestWorkDir = config.workDir?.let { resolveGuestWorkDir(it, config.bindings) }
+        if (guestWorkDir != null) {
             add("-w")
-            add(config.workDir.absolutePath)
+            add(guestWorkDir)
         }
         add("-r")
         add(config.rootfs.absolutePath)
         addAll(config.command)
+    }
+
+    /**
+     * PRoot `-w` takes a guest path. Callers configure host directories, so translate a host
+     * work directory through the bindings (e.g. host `workspace` -> guest `/workspace`).
+     */
+    fun resolveGuestWorkDir(hostWorkDir: File, bindings: List<MountBinding>): String? {
+        val target = hostWorkDir.absoluteFile.normalize()
+        val match = bindings
+            .map { it to it.hostPath.absoluteFile.normalize() }
+            .filter { (_, hostPath) ->
+                target == hostPath || target.path.startsWith(hostPath.path + File.separator)
+            }
+            .maxByOrNull { (_, hostPath) -> hostPath.path.length }
+            ?: return null
+        val (binding, hostPath) = match
+        val relative = target.relativeTo(hostPath).invariantSeparatorsPath
+        val base = binding.guestPath.trimEnd('/')
+        return if (relative.isEmpty() || relative == ".") base.ifEmpty { "/" } else "$base/$relative"
     }
 
     fun defaultBindings(): List<MountBinding> = listOf(
@@ -166,6 +194,12 @@ class ProotLauncher(
         MountBinding(partitions.data, "/data"),
         MountBinding(partitions.homeUser, "/home/user"),
         MountBinding(partitions.diagnostics, "/diagnostics"),
+        MountBinding(partitions.runtime, "/runtime", readOnly = true),
+        // Android apps run under an unprivileged uid; /dev/null and friends are needed by
+        // git/node, and some libc calls expect /proc and /sys to exist from the host.
+        MountBinding(File("/dev"), "/dev", readOnly = true),
+        MountBinding(File("/proc"), "/proc", readOnly = true),
+        MountBinding(File("/sys"), "/sys", readOnly = true),
     )
 
     fun start(config: ProotStartConfig, processFactory: (List<String>, Map<String, String>, File?) -> ManagedProcess = ::defaultFactory): ProotLaunchResult {
@@ -193,9 +227,13 @@ class ProotLauncher(
         val env = buildMap {
             putAll(config.environment)
             put("PROOT_TMP_DIR", File(partitions.downloads, "tmp").apply { mkdirs() }.absolutePath)
+            put("PROOT_NO_SECCOMP", "1")
             config.loader?.let { put("PROOT_LOADER", it.absolutePath) }
             put("HOME", "/home/user")
+            put("TMPDIR", "/tmp")
             put("MORPHSTAGE_ROOTFS_DIR", "/runtime/rootfs-base")
+            put("MORPHSTAGE_ROOT_DIR", "/runtime")
+            put("MORPHSTAGE_BUILTIN_STAGE_DIR", "/runtime/plugins-builtin/default-stage")
             put("MORPHSTAGE_WORKSPACE_DIR", "/workspace")
             put("MORPHSTAGE_PLUGINS_DIR", "/workspace/plugins")
             put("MORPHSTAGE_SHELL_DIR", "/workspace/shell")

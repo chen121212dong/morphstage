@@ -3,31 +3,37 @@ package io.github.morphstage.app
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import android.view.Display
-import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.morphstage.app.browser.EdgeToEdgeDisplayController
 import io.github.morphstage.app.browser.MainStageWebView
+import io.github.morphstage.app.runtime.BootProgress
 import io.github.morphstage.app.runtime.KernelClient
 import io.github.morphstage.app.runtime.StartupPhase
-import java.io.File
 
 class MainActivity : ComponentActivity() {
     private lateinit var app: MorphStageApplication
-    private var kernelClient: KernelClient? = null
+    private val kernelClient: KernelClient get() = app.kernelClient
     private var stageWebView: MainStageWebView? = null
     private var rescue: RescueActions? = null
+    private var localStageLoaded = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,9 +41,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         configureOriginOsHighRefresh()
         recordDeviceBaseline()
-        kernelClient = app.runtime.createKernelClient().also { it.connect() }
-
-        val actions = RescueActions(app.runtime, app.automation) { kernelClient }
+        val actions = RescueActions(app.runtime, app.automation) { app.kernelClient }
         rescue = actions
 
         setContent {
@@ -47,11 +51,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // One process-wide bootstrap: Activity recreation does not restart PRoot or lose the
+        // in-flight download/health state.
+        app.ensureBootstrapStarted()
         app.runtime.logger.info("app", "MainActivity created")
     }
 
     @Composable
     private fun MorphStageHost(actions: RescueActions) {
+        var bootState by remember { mutableStateOf(app.bootUiState) }
+        DisposableEffect(Unit) {
+            val listener: (io.github.morphstage.app.runtime.BootUiState) -> Unit = { state ->
+                runOnUiThread { bootState = state }
+            }
+            app.addBootListener(listener)
+            onDispose { app.removeBootListener(listener) }
+        }
         Box(modifier = Modifier.fillMaxSize()) {
             // Main stage WebView is the bottom layer; the native rescue panel is always above it.
             AndroidView(
@@ -69,10 +84,11 @@ class MainActivity : ComponentActivity() {
                         },
                     ).also { webView ->
                         stageWebView = webView
+                        localStageLoaded = false
                         webView.registerMainStageBridges()
-                        val start = System.currentTimeMillis()
-                        if (webView.loadLocalStage()) {
-                            app.runtime.metrics.record(StartupPhase.WEBVIEW_LOAD, 0, "load-started")
+                        if (app.bootUiState.ready && webView.loadLocalStage()) {
+                            localStageLoaded = true
+                            app.runtime.metrics.record(StartupPhase.WEBVIEW_LOAD, 0, "boot-ready")
                         }
                     }
                 },
@@ -86,15 +102,37 @@ class MainActivity : ComponentActivity() {
                 onRestartProot = { actions.restartProot() },
                 onRollback = { actions.rollbackGit() },
                 onExport = { actions.exportDiagnostics() },
+                bootMessage = bootState.progress?.let { formatBootProgress(it) },
+                bootError = bootState.error,
+                bootReady = bootState.ready,
+                onRetryBoot = {
+                    app.retryBootstrap()
+                },
             )
+            if (!bootState.ready && bootState.error == null) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        bootState.progress?.let { formatBootProgress(it) } ?: "正在启动内核…",
+                        color = ComposeColor.White,
+                    )
+                }
+            }
+            LaunchedEffect(bootState.ready) {
+                if (bootState.ready && !localStageLoaded) {
+                    val loaded = stageWebView?.loadLocalStage() == true
+                    if (loaded) {
+                        localStageLoaded = true
+                        app.runtime.metrics.record(StartupPhase.WEBVIEW_LOAD, 0, "boot-ready")
+                    }
+                }
+            }
         }
     }
 
     override fun onDestroy() {
+        localStageLoaded = false
         stageWebView?.destroy()
         stageWebView = null
-        kernelClient?.close()
-        kernelClient = null
         super.onDestroy()
     }
 
@@ -133,6 +171,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+private fun formatBootProgress(progress: BootProgress): String {
+    val base = "${progress.stage.label}：${progress.message}"
+    if (progress.totalBytes <= 0) return base
+    val mb = 1024.0 * 1024.0
+    return "$base（${"%.1f".format(progress.downloadedBytes / mb)} / ${"%.1f".format(progress.totalBytes / mb)} MB）"
+}
+
 
 /** Small holder so BuildConfig does not need to be generated in unit tests. */
 object BuildConfigVersion {
