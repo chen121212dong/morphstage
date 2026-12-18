@@ -25,7 +25,7 @@
 
 - 构建流水线：`scripts/build_rootfs_arm64.sh` 与 `.github/workflows/build-rootfs-arm64.yml`
 - 基础镜像：官方 Debian `bookworm-slim`（`linux/arm64`，glibc，零 musl/Alpine），预装 `git`、`ca-certificates` 与官方 Node.js `v24.24.0`（`node-v24.24.0-linux-arm64.tar.xz`，SHA-256：`1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31`，MIT）。
-- 清单契约：`scripts/rootfs-manifest.json`（打包至 APK `assets/morphstage-runtime/rootfs-manifest.json`），发布 `stage0-rootfs-v1` 后锁定最终归档 SHA-256。
+- 清单契约：`scripts/rootfs-manifest.json`（打包至 APK `assets/morphstage-runtime/rootfs-manifest.json`），已发布 `stage0-rootfs-v1`（`morphstage-rootfs-arm64-glibc.tar.gz`，SHA-256：`da839c9f645312be7c169005133a05c3ef83eda8962b11d5ed0f608ecc33ac57`）。
 
 ## 其他第三方组件（阶段 0 锁定清单）
 

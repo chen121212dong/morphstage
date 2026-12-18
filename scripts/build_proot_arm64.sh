@@ -16,7 +16,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHECKER="${REPO_ROOT}/scripts/check_16kb_alignment.py"
 
 PROOT_VERSION="5.1.107.105"
-PROOT_URL="https://github.com/termux/proot/archive/refs/tags/v${PROOT_VERSION}.tar.gz"
 PROOT_ZIP_URL="https://github.com/termux/proot/archive/v${PROOT_VERSION}.zip"
 PROOT_ZIP_SHA256="d41ccba799f2998b19f13b89cf1bcc756cdd1f264f8d74f41fbf6bcf77990971"
 
@@ -51,7 +50,6 @@ done
 
 NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK:-}}}"
 if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
-  # Probe standard GitHub Actions runner locations
   for candidate in \
     "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* \
     /usr/local/lib/android/sdk/ndk/*; do
@@ -81,7 +79,7 @@ export OBJCOPY="${TOOLCHAIN}/bin/llvm-objcopy"
 export OBJDUMP="${TOOLCHAIN}/bin/llvm-objdump"
 export READELF="${TOOLCHAIN}/bin/llvm-readelf"
 
-for tool in "${CC}" "${AR}" "${STRIP}" "${OBJCOPY}" "${OBJDUMP}"; do
+for tool in "${CC}" "${AR}" "${STRIP}" "${OBJCOPY}" "${OBJDUMP}" "${READELF}"; do
   if [[ ! -x "${tool}" ]]; then
     echo "ERROR: Missing NDK tool: ${tool}" >&2
     exit 1
@@ -112,48 +110,58 @@ echo "${PROOT_ZIP_SHA256}  ${WORK_DIR}/proot-v${PROOT_VERSION}.zip" | sha256sum 
 cp "${WORK_DIR}/talloc-${TALLOC_VERSION}.tar.gz" "${OUT_DIR}/sources/"
 cp "${WORK_DIR}/proot-v${PROOT_VERSION}.zip" "${OUT_DIR}/sources/"
 
-echo "[2/5] Cross-compiling static libtalloc.a (arm64-v8a)..."
+echo "[2/5] Cross-compiling static libtalloc.a (arm64-v8a, direct NDK compile without waf)..."
 tar -xzf "${WORK_DIR}/talloc-${TALLOC_VERSION}.tar.gz" -C "${WORK_DIR}"
 pushd "${WORK_DIR}/talloc-${TALLOC_VERSION}" >/dev/null
-cat <<'EOF' > cross-answers.txt
-Checking uname sysname type: "Linux"
-Checking uname machine type: "aarch64"
-Checking uname release type: "dontcare"
-Checking uname version type: "dontcare"
-Checking simple C program: OK
-building library support: OK
-Checking for large file support: OK
-Checking for -D_FILE_OFFSET_BITS=64: OK
-Checking for WORDS_BIGENDIAN: NO
-Checking for C99 vsnprintf: OK
-Checking for HAVE_SECURE_MKSTEMP: OK
-rpath library support: OK
--Wl,--version-script support: FAIL
-Checking correct behavior of strtoll: OK
-Checking correct behavior of strptime: OK
-Checking for HAVE_IFACE_GETIFADDRS: OK
-Checking for HAVE_IFACE_IFCONF: OK
-Checking for HAVE_IFACE_IFREQ: OK
-Checking getconf LFS_CFLAGS: OK
-Checking for large file support without additional flags: OK
-Checking for working strptime: OK
-Checking for HAVE_SHARED_MMAP: OK
-Checking for HAVE_MREMAP: OK
-Checking for HAVE_INCOHERENT_MMAP: OK
-Checking getconf large file support flags work: OK
+cat <<'EOF' > replace.h
+#ifndef _MORPHSTAGE_TALLOC_REPLACE_H
+#define _MORPHSTAGE_TALLOC_REPLACE_H
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <limits.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/types.h>
+
+#ifndef _PUBLIC_
+#define _PUBLIC_ __attribute__((visibility("default")))
+#endif
+#ifndef PRINTF_ATTRIBUTE
+#define PRINTF_ATTRIBUTE(a1, a2) __attribute__((format(printf, a1, a2)))
+#endif
+#ifndef discard_const_p
+#define discard_const_p(type, ptr) ((type *)(uintptr_t)(const void *)(ptr))
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef likely
+#define likely(x) __builtin_expect(!!(x), 1)
+#endif
+#ifndef unlikely
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#endif
+#endif
 EOF
 
-CFLAGS="-O2 -fPIC -Wl,-z,max-page-size=16384" \
-LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
-  ./configure \
-    --prefix="${WORK_DIR}/prefix" \
-    --disable-rpath \
-    --disable-python \
-    --cross-compile \
-    --cross-answers=cross-answers.txt
-
-make -j"$(nproc)"
-"${AR}" rcs "${WORK_DIR}/prefix/lib/libtalloc.a" bin/default/talloc*.o
+"${CC}" -O2 -fPIC -c talloc.c -o talloc.o -I. \
+  -DHAVE_CONSTRUCTOR_ATTRIBUTE=1 \
+  -DHAVE_GETAUXVAL=1 \
+  -DHAVE_SYS_AUXV_H=1 \
+  -DHAVE_INTPTR_T=1 \
+  -DHAVE_VA_COPY=1
+"${AR}" rcs "${WORK_DIR}/prefix/lib/libtalloc.a" talloc.o
 cp -f talloc.h "${WORK_DIR}/prefix/include/talloc.h"
 popd >/dev/null
 
@@ -163,17 +171,17 @@ PROOT_SRC="${WORK_DIR}/proot-${PROOT_VERSION}"
 
 pushd "${PROOT_SRC}/src" >/dev/null
 # Pass LOADER_LDFLAGS/CFLAGS/LDFLAGS via environment so GNUmakefile `+=` appends cleanly.
+# Note triple-escaped quotes on VERSION so the string literal survives make's /bin/sh expansion.
 PROOT_UNBUNDLE_LOADER="/usr/libexec/proot" \
-CPPFLAGS="-DARG_MAX=131072 -DVERSION=\"${PROOT_VERSION}\" -I${WORK_DIR}/prefix/include" \
+CPPFLAGS="-DARG_MAX=131072 -DVERSION=\\\"${PROOT_VERSION}\\\" -I${WORK_DIR}/prefix/include" \
 CFLAGS="-O2 -fPIE -I${WORK_DIR}/prefix/include" \
-LDFLAGS="-pie -L${WORK_DIR}/prefix/lib -Wl,-Bstatic -ltalloc -Wl,-Bdynamic -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,noexecstack" \
+LDFLAGS="-pie -L${WORK_DIR}/prefix/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,noexecstack" \
 LOADER_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
   make -f GNUmakefile -j"$(nproc)" V=1 proot
 
 cp -f proot "${OUT_DIR}/libproot.so"
 cp -f loader/loader "${OUT_DIR}/libproot-loader.so"
 "${STRIP}" --strip-unneeded "${OUT_DIR}/libproot.so" || true
-"${STRIP}" --strip-unneeded "${OUT_DIR}/libproot-loader.so" || true
 chmod 0755 "${OUT_DIR}/libproot.so" "${OUT_DIR}/libproot-loader.so"
 cp -f "${PROOT_SRC}/COPYING" "${OUT_DIR}/COPYING.GPL-2.0.txt"
 popd >/dev/null
