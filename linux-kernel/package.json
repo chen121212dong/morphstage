@@ -1,0 +1,15 @@
+{
+  "name": "morphstage-linux-kernel",
+  "version": "0.1.0-stage0",
+  "description": "MorphStage portable TypeScript microkernel (PRoot glibc Linux / Windows Stage 4 ready)",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test test/*.test.ts"
+  }
+}

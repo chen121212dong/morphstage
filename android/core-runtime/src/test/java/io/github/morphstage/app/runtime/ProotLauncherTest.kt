@@ -1,0 +1,141 @@
+package io.github.morphstage.app.runtime
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class ProotLauncherTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private class FakeProcess(
+        private val exitCode: Int,
+        private val stderr: String,
+        private val waitLatch: CountDownLatch = CountDownLatch(0),
+    ) : ProotLauncher.ManagedProcess {
+        val destroyed = java.util.concurrent.atomic.AtomicBoolean(false)
+        override fun waitForExit(): Int { waitLatch.await(5, TimeUnit.SECONDS); return exitCode }
+        override fun stderrStream(): InputStream = ByteArrayInputStream(stderr.toByteArray())
+        override fun destroy(graceMs: Long): Boolean { destroyed.set(true); return true }
+    }
+
+    private fun setup(): Triple<StoragePartitionManager, DiagnosticsLogger, ProotLauncher> {
+        val pm = StoragePartitionManager(tmp.newFolder("root-${System.nanoTime()}"))
+        pm.ensureAllDirectories()
+        val logger = DiagnosticsLogger(pm.diagnostics)
+        return Triple(pm, logger, ProotLauncher(pm, logger) { true })
+    }
+
+    private fun config(pm: StoragePartitionManager): ProotStartConfig {
+        val exe = File(tmp.root, "libproot.so").apply { writeText("fixture") }
+        return ProotStartConfig(executable = exe, loader = null, rootfs = pm.rootfsBase, hostRoot = pm.rootDir, bindings = pm.let { ProotLauncher(it, DiagnosticsLogger(it.diagnostics)).defaultBindings() })
+    }
+
+    @Test fun buildsBindMountArgumentsForAllPartitions() {
+        val (pm, logger, launcher) = setup()
+        val args = launcher.buildArguments(config(pm))
+        val joined = args.joinToString(" ")
+        assertTrue(joined.contains("-b ${pm.plugins.absolutePath}:/workspace/plugins"))
+        assertTrue(joined.contains("-b ${pm.shell.absolutePath}:/workspace/shell"))
+        assertTrue(joined.contains("-b ${pm.data.absolutePath}:/data"))
+        assertTrue(joined.contains("-b ${pm.homeUser.absolutePath}:/home/user"))
+        assertTrue(joined.contains("-b ${pm.diagnostics.absolutePath}:/diagnostics"))
+        assertTrue(joined.contains("-r ${pm.rootfsBase.absolutePath}"))
+    }
+
+    @Test fun startStopRestartStateMachine() {
+        val (pm, logger, launcher) = setup()
+        val cfg = config(pm)
+        val process = FakeProcess(0, "", CountDownLatch(1))
+        val r1 = launcher.start(cfg) { _, _, _ -> process }
+        assertTrue(r1.started)
+        assertEquals(ProotState.RUNNING, launcher.state())
+        assertTrue(launcher.stop())
+        assertTrue(process.destroyed.get())
+        assertEquals(ProotState.STOPPED, launcher.state())
+
+        val r2 = launcher.restart(cfg) { _, _, _ -> FakeProcess(0, "") }
+        assertTrue(r2.started)
+        assertEquals(1, launcher.restartCount())
+        launcher.stop()
+    }
+
+    @Test fun capturesSigsegvFromStderrAndWritesDiagnostics() {
+        val (pm, logger, launcher) = setup()
+        val cfg = config(pm)
+        val stderr = "proot warning: ptrace\nchild terminated with signal 11 (SIGSEGV)\n"
+        val started = launcher.start(cfg) { _, _, _ -> FakeProcess(139, stderr) }
+        assertTrue(started.started)
+        val deadline = System.currentTimeMillis() + 3000
+        while (launcher.lastExit() == null && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        val exit = launcher.lastExit()
+        assertNotNull(exit)
+        assertEquals("SIGSEGV", exit!!.signalName)
+        assertEquals(11, exit.signal)
+        assertTrue(launcher.signalDiagnostics().observedSignals().contains("SIGSEGV"))
+        assertTrue(logger.recent(50).any { it.category == "proot-signal" && it.message.contains("SIGSEGV") })
+        assertTrue(logger.readDiskLines().any { it.contains("SIGSEGV") })
+    }
+
+    @Test fun capturesSigsysAndSigabrtSignals() {
+        val cases = listOf(
+            Triple("child terminated with signal 31 (SIGSYS)\n", 159, "SIGSYS"),
+            Triple("Fatal: SIGABRT\n", 134, "SIGABRT"),
+        )
+        for ((stderr, code, name) in cases) {
+            val (pm, logger, launcher) = setup()
+            val started = launcher.start(config(pm)) { _, _, _ -> FakeProcess(code, stderr) }
+            assertTrue(started.started)
+            val deadline = System.currentTimeMillis() + 3000
+            while (launcher.lastExit() == null && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            assertEquals(name, launcher.lastExit()?.signalName)
+            assertTrue(logger.recent(50).any { it.message.contains(name) })
+        }
+    }
+
+    @Test fun failsCleanlyWhenExecutableMissing() {
+        val (pm, logger, _) = setup()
+        val launcher = ProotLauncher(pm, logger) { false }
+        val cfg = config(pm)
+        val result = launcher.start(cfg) { _, _, _ -> FakeProcess(0, "") }
+        assertEquals(false, result.started)
+        assertEquals(ProotState.FAILED, launcher.state())
+    }
+
+    @Test fun packagedLibprootFixtureIs16kbAlignedArm64Elf() {
+        val candidates = listOf(
+            File("src/main/jniLibs/arm64-v8a/libproot.so"),
+            File("core-runtime/src/main/jniLibs/arm64-v8a/libproot.so"),
+        )
+        val file = candidates.firstOrNull { it.exists() }
+        assertNotNull("libproot.so fixture must be present in jniLibs", file)
+        val bytes = file!!.readBytes()
+        assertEquals(0x7f, bytes[0].toInt() and 0xff)
+        assertEquals('E'.code, bytes[1].toInt())
+        assertEquals(183, (bytes[18].toInt() and 0xff) or ((bytes[19].toInt() and 0xff) shl 8))
+        val phoff = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(32)
+        val align = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(phoff.toInt() + 48)
+        assertTrue("p_align must be >= 16384, got $align", align >= 16384 && align % 16384L == 0L)
+    }
+
+    @Test fun packagedLoaderFixtureIsAlso16kbAlignedArm64Elf() {
+        val file = listOf(
+            File("src/main/jniLibs/arm64-v8a/libproot-loader.so"),
+            File("core-runtime/src/main/jniLibs/arm64-v8a/libproot-loader.so"),
+        ).firstOrNull { it.exists() }
+        assertNotNull(file)
+        val bytes = file!!.readBytes()
+        assertEquals(0x7f, bytes[0].toInt() and 0xff)
+        assertEquals(183, (bytes[18].toInt() and 0xff) or ((bytes[19].toInt() and 0xff) shl 8))
+        val phoff = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(32)
+        val align = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(phoff.toInt() + 48)
+        assertTrue(align >= 16384 && align % 16384L == 0L)
+    }
+}

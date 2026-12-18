@@ -1,0 +1,324 @@
+package io.github.morphstage.app.runtime
+
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class ProotState { STOPPED, STARTING, RUNNING, STOPPING, FAILED }
+
+data class ProotStartConfig(
+    val executable: File,
+    val loader: File?,
+    val rootfs: File,
+    val hostRoot: File,
+    val bindings: List<MountBinding>,
+    val command: List<String> = listOf("/usr/bin/env", "PROOT_NO_SECCOMP=1", "/usr/bin/node", "/workspace/kernel/src/index.ts"),
+    val environment: Map<String, String> = emptyMap(),
+    val workDir: File? = null,
+)
+
+data class MountBinding(val hostPath: File, val guestPath: String, val readOnly: Boolean = false)
+
+/** A terminated process and the signal that ended it (if any). */
+data class ProcessExit(val exitCode: Int, val signal: Int?, val signalName: String?, val stderrTail: List<String>)
+
+data class ProotLaunchResult(val started: Boolean, val state: ProotState, val message: String, val command: List<String>)
+
+class SignalDiagnostics(
+    private val logger: DiagnosticsLogger,
+    private val maxTailLines: Int = 80,
+) {
+    private val reportedKeys = CopyOnWriteArrayList<String>()
+    private val reportedSignals = CopyOnWriteArrayList<String>()
+
+    fun report(signalName: String, exitCode: Int, stage: String, stderrTail: List<String>) {
+        val key = "$signalName:$exitCode:$stage"
+        if (reportedKeys.contains(key)) return
+        reportedKeys.add(key)
+        if (!reportedSignals.contains(signalName)) reportedSignals.add(signalName)
+        logger.error("proot-signal", "PRoot terminated by signal $signalName", mapOf(
+            "signal" to signalName,
+            "exitCode" to exitCode,
+            "stage" to stage,
+            "stderrTail" to stderrTail.takeLast(20),
+        ))
+    }
+
+    fun observedSignals(): List<String> = reportedSignals.toList()
+
+    companion object {
+        private val SIGNAL_NAMES = mapOf(
+            1 to "SIGHUP", 2 to "SIGINT", 3 to "SIGQUIT", 4 to "SIGILL", 5 to "SIGTRAP",
+            6 to "SIGABRT", 7 to "SIGBUS", 8 to "SIGFPE", 9 to "SIGKILL", 11 to "SIGSEGV",
+            13 to "SIGPIPE", 14 to "SIGALRM", 15 to "SIGTERM", 31 to "SIGSYS",
+        )
+
+        fun nameOf(signal: Int): String = SIGNAL_NAMES[signal] ?: "SIG$signal"
+
+        /** Extracts "signal 11 (SIGSEGV)" or "SIGSYS" from process stderr lines. */
+        fun detectSignal(stderrLines: List<String>, exitCode: Int): Pair<Int?, String?> {
+            val text = stderrLines.joinToString("\n")
+            val patterns = listOf(
+                Regex("signal\\s+(\\d+)\\s*\\(([A-Z0-9]+)\\)", RegexOption.IGNORE_CASE),
+                Regex("\\b(SIG[A-Z0-9]+)\\b"),
+            )
+            for (line in text.lines().reversed()) {
+                val m1 = patterns[0].find(line)
+                if (m1 != null) {
+                    val num = m1.groupValues[1].toIntOrNull()
+                    return num to (m1.groupValues[2].uppercase() .let { if (it.startsWith("SIG")) it else nameOf(num ?: 0) })
+                }
+                val m2 = patterns[1].find(line)
+                if (m2 != null) {
+                    val name = m2.groupValues[1].uppercase()
+                    val num = SIGNAL_NAMES.entries.firstOrNull { it.value == name }?.key
+                    return num to name
+                }
+            }
+            // POSIX shells report 128+signal for killed children.
+            if (exitCode in 129..159) {
+                val sig = exitCode - 128
+                return sig to nameOf(sig)
+            }
+            return null to null
+        }
+    }
+}
+
+/**
+ * State machine around the PRoot process. It supports injectable executors/process factories
+ * so signal handling and the start/stop/restart lifecycle can be tested on the JVM.
+ */
+class ProotLauncher(
+    private val partitions: StoragePartitionManager,
+    private val logger: DiagnosticsLogger,
+    private val executableProbe: (File) -> Boolean = { it.isFile && it.canExecute() },
+) {
+    private val lock = Any()
+    private val signalDiagnostics = SignalDiagnostics(logger)
+    private var state: ProotState = ProotState.STOPPED
+    private var current: ManagedProcess? = null
+    private var restartCount = 0
+    private var lastExit: ProcessExit? = null
+    private var listeners = CopyOnWriteArrayList<(ProotState) -> Unit>()
+
+    fun state(): ProotState = synchronized(lock) { state }
+
+    fun lastExit(): ProcessExit? = synchronized(lock) { lastExit }
+
+    fun signalDiagnostics(): SignalDiagnostics = signalDiagnostics
+
+    fun addStateListener(listener: (ProotState) -> Unit) { listeners.add(listener) }
+
+    fun restartCount(): Int = synchronized(lock) { restartCount }
+
+    /** Locates the packaged arm64 libproot.so from the native library dir or a fallback dir. */
+    fun locateProotBinary(nativeLibraryDir: File?): File? {
+        val candidates = buildList {
+            if (nativeLibraryDir != null) {
+                add(File(nativeLibraryDir, "libproot.so"))
+                add(File(nativeLibraryDir, "arm64-v8a/libproot.so"))
+            }
+            add(File(partitions.rootfsBase, "usr/bin/proot"))
+        }
+        return candidates.firstOrNull { it.exists() }
+    }
+
+    fun locateLoader(nativeLibraryDir: File?): File? {
+        val candidates = buildList {
+            if (nativeLibraryDir != null) {
+                add(File(nativeLibraryDir, "libproot-loader.so"))
+                add(File(nativeLibraryDir, "libproot-loader-arm64.so"))
+            }
+            add(File(partitions.rootfsBase, "usr/lib/ld-linux-aarch64.so.1"))
+            add(File(partitions.rootfsBase, "lib/ld-linux-aarch64.so.1"))
+        }
+        return candidates.firstOrNull { it.exists() }
+    }
+
+    fun buildArguments(config: ProotStartConfig): List<String> = buildList {
+        add(config.executable.absolutePath)
+        if (config.loader != null) add("-L") else add("--link2symlink")
+        for (binding in config.bindings) {
+            // PRoot's -r is the rootfs root option, not read-only. All bindings use -b.
+            // readOnly is carried as metadata for callers; PRoot 5.x has no per-binding ro flag.
+            add("-b")
+            add("${binding.hostPath.absolutePath}:${binding.guestPath}")
+        }
+        if (config.workDir != null) add("-w")
+        if (config.workDir != null) add(config.workDir.absolutePath)
+        add("-r")
+        add(config.rootfs.absolutePath)
+        addAll(config.command)
+    }
+
+    fun defaultBindings(): List<MountBinding> = listOf(
+        MountBinding(partitions.plugins, "/workspace/plugins"),
+        MountBinding(partitions.shell, "/workspace/shell"),
+        MountBinding(partitions.data, "/data"),
+        MountBinding(partitions.homeUser, "/home/user"),
+        MountBinding(partitions.diagnostics, "/diagnostics"),
+    )
+
+    fun start(config: ProotStartConfig, processFactory: (List<String>, Map<String, String>, File?) -> ManagedProcess = ::defaultFactory): ProotLaunchResult {
+        synchronized(lock) {
+            if (state == ProotState.RUNNING || state == ProotState.STARTING) {
+                return ProotLaunchResult(false, state, "PRoot already running", emptyList())
+            }
+            if (!executableProbe(config.executable)) {
+                state = ProotState.FAILED
+                logger.error("proot", "PRoot binary not executable", mapOf("path" to config.executable.absolutePath))
+                notifyState()
+                return ProotLaunchResult(false, state, "PRoot binary is missing or not executable", emptyList())
+            }
+            if (!config.rootfs.exists() || !config.rootfs.isDirectory) {
+                state = ProotState.FAILED
+                logger.error("proot", "Rootfs base is missing", mapOf("rootfs" to config.rootfs.absolutePath))
+                notifyState()
+                return ProotLaunchResult(false, state, "Rootfs base is missing", emptyList())
+            }
+            state = ProotState.STARTING
+            notifyState()
+        }
+
+        val args = buildArguments(config)
+        val env = buildMap {
+            putAll(config.environment)
+            put("PROOT_TMP_DIR", File(partitions.downloads, "tmp").apply { mkdirs() }.absolutePath)
+            put("HOME", "/home/user")
+            put("MORPHSTAGE_DATA_DIR", "/data")
+            put("MORPHSTAGE_PLUGINS_DIR", "/workspace/plugins")
+            put("MORPHSTAGE_SHELL_DIR", "/workspace/shell")
+        }
+        val tail = java.util.Collections.synchronizedList(mutableListOf<String>())
+        try {
+            val process = processFactory(args, env, config.workDir)
+            synchronized(lock) { current = process }
+            // Drain stderr synchronously before waiting: fake and real processes may close
+            // quickly, and diagnostics must be complete before lastExit is published.
+            val reader = Thread({
+                try {
+                    process.stderrStream().bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            synchronized(tail) {
+                                tail.add(line)
+                                if (tail.size > 80) tail.removeAt(0)
+                            }
+                            logger.debug("proot", line.take(500))
+                        }
+                    }
+                } catch (_: Throwable) { }
+            }, "proot-stderr").apply { isDaemon = true; start() }
+            val waiter = Thread({
+                val code = process.waitForExit()
+                reader.join(1500)
+                val tailSnapshot = synchronized(tail) { tail.toList() }
+                val (sigNum, sigName) = SignalDiagnostics.detectSignal(tailSnapshot, code)
+                val exit = ProcessExit(code, sigNum, sigName, tailSnapshot)
+                if (sigName != null) {
+                    signalDiagnostics.report(sigName, code, "running", tailSnapshot)
+                    logger.error("proot", "PRoot signal failure captured", mapOf("signal" to sigName, "exitCode" to code))
+                } else if (code != 0) {
+                    logger.error("proot", "PRoot exited with non-zero code", mapOf("exitCode" to code))
+                }
+                synchronized(lock) {
+                    lastExit = exit
+                    current = null
+                    state = if (state == ProotState.STOPPING || code == 0) ProotState.STOPPED else ProotState.FAILED
+                }
+                notifyState()
+            }, "proot-wait").apply { isDaemon = true; start() }
+
+            synchronized(lock) {
+                if (state == ProotState.STARTING) {
+                    state = ProotState.RUNNING
+                }
+                notifyState()
+            }
+            logger.info("proot", "PRoot started", mapOf(
+                "executable" to config.executable.name,
+                "loader" to (config.loader?.name ?: "none"),
+                "bindings" to config.bindings.size,
+            ))
+            return ProotLaunchResult(true, state(), "PRoot started", args)
+        } catch (t: Throwable) {
+            synchronized(lock) {
+                state = ProotState.FAILED
+                current = null
+                notifyState()
+            }
+            logger.error("proot", "Failed to start PRoot", mapOf("error" to (t.message ?: t.javaClass.simpleName)))
+            return ProotLaunchResult(false, state(), "Failed to start PRoot: ${t.message}", args)
+        }
+    }
+
+    fun stop(graceMs: Long = 1500): Boolean {
+        val process: ManagedProcess?
+        synchronized(lock) {
+            process = current
+            if (process == null) {
+                state = ProotState.STOPPED
+                notifyState()
+                return true
+            }
+            state = ProotState.STOPPING
+            notifyState()
+        }
+        val killed = process!!.destroy(graceMs)
+        synchronized(lock) {
+            if (current === process) current = null
+            state = ProotState.STOPPED
+            notifyState()
+        }
+        logger.info("proot", "PRoot stopped", mapOf("graceful" to killed))
+        return killed
+    }
+
+    fun restart(config: ProotStartConfig, processFactory: (List<String>, Map<String, String>, File?) -> ManagedProcess = ::defaultFactory): ProotLaunchResult {
+        stop()
+        synchronized(lock) { restartCount++ }
+        return start(config, processFactory)
+    }
+
+    private fun notifyState() {
+        val s = synchronized(lock) { state }
+        listeners.forEach { runCatching { it(s) } }
+    }
+
+    /** Minimal abstraction over Process so tests can inject a scripted exit. */
+    interface ManagedProcess {
+        fun waitForExit(): Int
+        fun stderrStream(): InputStream
+        fun destroy(graceMs: Long): Boolean
+    }
+
+    class JavaProcess(private val process: Process) : ManagedProcess {
+        override fun waitForExit(): Int = process.waitFor()
+        override fun stderrStream(): InputStream = process.errorStream
+        override fun destroy(graceMs: Long): Boolean {
+            process.destroy()
+            val exited = process.waitFor(graceMs, TimeUnit.MILLISECONDS)
+            if (!exited) {
+                process.destroyForcibly()
+                process.waitFor(1, TimeUnit.SECONDS)
+            }
+            return exited
+        }
+    }
+
+    companion object {
+        fun defaultFactory(command: List<String>, env: Map<String, String>, workDir: File?): ManagedProcess {
+            val pb = ProcessBuilder(command)
+            pb.environment().putAll(env)
+            if (workDir != null) pb.directory(workDir)
+            pb.redirectErrorStream(false)
+            return JavaProcess(pb.start())
+        }
+    }
+}

@@ -1,0 +1,145 @@
+name: Stage 0 CI & APK Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stage0-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-and-compliance:
+    name: Linux Kernel Tests & Compliance Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run Linux microkernel test suite (AC-0-05/06/07/10/11/G-01)
+        working-directory: linux-kernel
+        run: npm test
+
+      - name: Run 16 KB ELF alignment checker self-test (AC-0-04)
+        run: python3 scripts/check_16kb_alignment.py --self-test
+
+      - name: Run static compliance & boundary audit (AC-0-10/AC-R-02/AC-G-01)
+        run: python3 scripts/audit_compliance.py
+
+      - name: Measure host Linux microkernel baseline (WBS 0.11)
+        run: node scripts/measure_kernel_baseline.mjs
+
+  android-build-and-test:
+    name: Android 4-Module Tests & arm64 Debug APK
+    runs-on: ubuntu-latest
+    needs: kernel-and-compliance
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK & accept licenses
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK platform & build-tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          COMPILE_SDK=$(grep -E '^compileSdk\s*=' android/gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/' || echo "37")
+          COMPILE_MINOR=$(grep -E '^compileSdkMinor\s*=' android/gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/' || echo "")
+          if [ -n "${COMPILE_MINOR}" ]; then
+            PLATFORM_PKG="platforms;android-${COMPILE_SDK}.${COMPILE_MINOR}"
+          else
+            PLATFORM_PKG="platforms;android-${COMPILE_SDK}"
+          fi
+          echo "Installing ${PLATFORM_PKG} and build-tools;37.0.0"
+          sdkmanager --install "${PLATFORM_PKG}" "build-tools;37.0.0" || \
+            sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" || \
+            sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x android/gradlew
+
+      - name: Run Android 4-module unit tests
+        working-directory: android
+        run: |
+          ./gradlew \
+            :core-runtime:testDebugUnitTest \
+            :core-automation:testDebugUnitTest \
+            :ui-browser:testDebugUnitTest \
+            :app:testDebugUnitTest \
+            --stacktrace
+
+      - name: Build arm64-v8a Debug APK
+        working-directory: android
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Audit built APK ABI & 16 KB ELF alignment (AC-0-04)
+        run: |
+          APK_PATH="$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)"
+          if [ -z "${APK_PATH}" ]; then
+            echo "ERROR: Debug APK not found!" >&2
+            exit 1
+          fi
+          echo "APK_PATH=${APK_PATH}" >> "$GITHUB_ENV"
+          python3 scripts/check_16kb_alignment.py --apk "${APK_PATH}"
+
+      - name: Generate SHA256SUMS.txt & stage release artifacts
+        run: |
+          mkdir -p dist-stage0
+          cp "${APK_PATH}" dist-stage0/morphstage-stage0-arm64-debug.apk
+          cp LICENSE THIRD_PARTY_NOTICES.md dist-stage0/
+          (cd dist-stage0 && sha256sum morphstage-stage0-arm64-debug.apk > SHA256SUMS.txt)
+          cat dist-stage0/SHA256SUMS.txt
+
+      - name: Upload Stage 0 APK & checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: morphstage-stage0-arm64-debug
+          path: dist-stage0/
+          retention-days: 30
+
+      - name: Upload Android unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-reports
+          path: |
+            android/core-runtime/build/reports/tests/
+            android/core-automation/build/reports/tests/
+            android/ui-browser/build/reports/tests/
+            android/app/build/reports/tests/
+          retention-days: 14
+
+      - name: Create GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-stage0/morphstage-stage0-arm64-debug.apk
+            dist-stage0/SHA256SUMS.txt
+            dist-stage0/LICENSE
+            dist-stage0/THIRD_PARTY_NOTICES.md
+          generate_release_notes: true

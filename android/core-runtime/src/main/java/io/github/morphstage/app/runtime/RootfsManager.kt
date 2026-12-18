@@ -1,0 +1,341 @@
+package io.github.morphstage.app.runtime
+
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
+
+class RootfsDownloadException(message: String, cause: Throwable? = null) : IOException(message, cause)
+class MuslRootfsException(message: String) : IOException(message)
+class RootfsVerificationException(message: String) : IOException(message)
+
+data class DownloadResult(val archive: File, val sha256: String, val mirror: String, val resumedFromBytes: Long)
+
+data class RootfsActivationResult(
+    val archive: File,
+    val sha256: String,
+    val mirror: String,
+    val swap: RootfsSwapResult,
+    val resumedFromBytes: Long = 0L,
+)
+
+/**
+ * Downloads a glibc arm64 rootfs shell archive with mirror fallback and HTTP Range resume,
+ * verifies SHA-256, rejects musl/Alpine archives, and only then atomically activates it.
+ * A failed verification or activation leaves the previous rootfs-base untouched.
+ */
+class RootfsManager(
+    private val partitions: StoragePartitionManager,
+    private val logger: DiagnosticsLogger,
+    private val mirrorUrls: List<String>,
+    private val expectedSha256: String,
+    private val archiveFileName: String = "rootfs-arm64-glibc.tar.gz",
+    private val connectTimeoutMs: Int = 15_000,
+    private val readTimeoutMs: Int = 30_000,
+    private val maxAttemptsPerMirror: Int = 2,
+    private val headerProvider: () -> Map<String, String> = { emptyMap() },
+) {
+    private val expected = expectedSha256.trim().lowercase(Locale.ROOT)
+
+    init {
+        require(mirrorUrls.isNotEmpty()) { "At least one mirror URL is required" }
+        require(Regex("^[0-9a-f]{64}$").matches(expected)) { "expectedSha256 must be 64 hex characters" }
+    }
+
+    fun partFile(): File = File(partitions.downloads, "$archiveFileName.part")
+
+    fun archiveFile(): File = File(partitions.downloads, archiveFileName)
+
+    fun sha256Of(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifySha256(file: File): Boolean = file.exists() && sha256Of(file) == expected
+
+    /**
+     * Downloads, verifies, extracts and activates. Throws on any failure without replacing
+     * an existing rootfs-base.
+     */
+    @Synchronized
+    fun downloadAndActivate(): RootfsActivationResult {
+        partitions.ensureAllDirectories()
+        val part = partFile()
+        var lastError: Throwable? = null
+        var lastShaMismatch = false
+
+        for (mirror in mirrorUrls) {
+            var attempt = 0
+            while (attempt < maxAttemptsPerMirror) {
+                attempt++
+                try {
+                    val result = downloadFromMirror(mirror, part)
+                    logger.info("rootfs", "Rootfs archive downloaded", mapOf(
+                        "mirror" to mirror,
+                        "bytes" to result.archive.length(),
+                        "resumedFromBytes" to result.resumedFromBytes,
+                    ))
+                    if (!verifySha256(result.archive)) {
+                        lastShaMismatch = true
+                        logger.error("rootfs", "SHA-256 verification failed; refusing activation", mapOf(
+                            "mirror" to mirror,
+                            "expected" to expected,
+                        ))
+                        if (result.archive.exists()) result.archive.delete()
+                        if (part.exists()) part.delete()
+                        lastError = RootfsVerificationException("SHA-256 mismatch for archive from $mirror")
+                        break
+                    }
+                    return activateVerifiedArchive(result)
+                } catch (e: RootfsVerificationException) {
+                    // Verified archive failed glibc/loader validation: definitive rejection.
+                    lastError = e
+                    throw e
+                } catch (e: MuslRootfsException) {
+                    // A musl/Alpine archive is a definitive rejection: do not retry or try other mirrors.
+                    lastError = e
+                    throw e
+                } catch (e: Throwable) {
+                    lastError = e
+                    logger.warn("rootfs", "Rootfs download attempt failed", mapOf(
+                        "mirror" to mirror,
+                        "attempt" to attempt,
+                        "error" to (e.message ?: e.javaClass.simpleName),
+                    ))
+                }
+            }
+        }
+
+        val reason = if (lastShaMismatch) "SHA-256 verification failed for all mirrors" else "all mirrors failed"
+        throw RootfsDownloadException("Unable to download verified rootfs: $reason", lastError)
+    }
+
+    private fun downloadFromMirror(mirror: String, part: File): DownloadResult {
+        val existing = if (part.exists()) part.length() else 0L
+        val connection = (URL(mirror).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            instanceFollowRedirects = true
+            setRequestProperty("Accept-Encoding", "identity")
+            setRequestProperty("User-Agent", "MorphStage-Rootfs/0.1")
+            if (existing > 0) setRequestProperty("Range", "bytes=$existing-")
+            headerProvider().forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+
+        var resumedFrom = 0L
+        try {
+            val code = connection.responseCode
+            when (code) {
+                HttpURLConnection.HTTP_PARTIAL -> {
+                    val contentRange = connection.getHeaderField("Content-Range") ?: ""
+                    val start = Regex("bytes\\s+(\\d+)-").find(contentRange)?.groupValues?.get(1)?.toLongOrNull()
+                    if (start == null || start != existing) {
+                        throw IOException("Invalid Content-Range for resume: $contentRange (expected start $existing)")
+                    }
+                    resumedFrom = existing
+                    connection.inputStream.use { input ->
+                        FileOutputStream(part, true).buffered().use { out -> input.copyTo(out) }
+                    }
+                }
+                HttpURLConnection.HTTP_OK -> {
+                    // Server ignored Range (or no Range was sent): restart from byte zero.
+                    resumedFrom = 0
+                    connection.inputStream.use { input ->
+                        FileOutputStream(part, false).buffered().use { out -> input.copyTo(out) }
+                    }
+                }
+                416 -> {
+                    // The local partial may already be complete; let SHA-256 decide.
+                    if (!part.exists()) throw IOException("HTTP 416 with no local partial file")
+                    resumedFrom = existing
+                }
+                else -> throw IOException("HTTP $code from $mirror")
+            }
+        } finally {
+            connection.disconnect()
+        }
+        if (!part.exists() || part.length() == 0L) throw IOException("Empty rootfs response from $mirror")
+        return DownloadResult(part, expected, mirror, resumedFrom)
+    }
+
+    private fun activateVerifiedArchive(result: DownloadResult): RootfsActivationResult {
+        val part = result.archive
+        val finalArchive = archiveFile()
+        if (finalArchive.exists()) finalArchive.delete()
+        if (!part.renameTo(finalArchive)) {
+            part.copyTo(finalArchive, overwrite = true)
+            part.delete()
+        }
+        val staging = File(partitions.downloads, ".rootfs-staging-${System.nanoTime()}")
+        try {
+            if (staging.exists()) StoragePartitionManager.deleteRecursively(staging)
+            if (!staging.mkdirs()) throw IOException("Unable to create staging dir")
+            extractArchive(finalArchive, staging)
+            validateGlibcArm64(staging)
+            val swap = partitions.replaceRootfsBase(staging)
+            logger.info("rootfs", "Rootfs verified and activated", mapOf(
+                "sha256" to result.sha256,
+                "backup" to (swap.backupPath?.name ?: "none"),
+                "preservedData" to swap.preservedData,
+                "preservedHomeUser" to swap.preservedHomeUser,
+            ))
+            return RootfsActivationResult(finalArchive, result.sha256, result.mirror, swap, result.resumedFromBytes)
+        } catch (e: Throwable) {
+            if (staging.exists()) StoragePartitionManager.deleteRecursively(staging)
+            logger.error("rootfs", "Rootfs activation rejected", mapOf(
+                "error" to (e.message ?: e.javaClass.simpleName),
+            ))
+            throw e
+        }
+    }
+
+    private fun extractArchive(archive: File, dest: File) {
+        val magic = ByteArray(4)
+        archive.inputStream().use { it.read(magic) }
+        val isGzip = magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
+        val isZip = magic[0] == 'P'.code.toByte() && magic[1] == 'K'.code.toByte()
+        when {
+            isZip -> extractZip(archive, dest)
+            isGzip -> extractTar(GZIPInputStream(BufferedInputStream(archive.inputStream())), dest)
+            archive.name.endsWith(".tar") -> extractTar(BufferedInputStream(archive.inputStream()), dest)
+            else -> throw IOException("Unsupported rootfs archive format: ${archive.name}")
+        }
+    }
+
+    private fun safeTarget(dest: File, rawName: String): File {
+        val normalized = rawName.replace('\\', '/').trimStart('/')
+        val parts = normalized.split('/').filter { it.isNotEmpty() && it != "." }
+        if (parts.isEmpty() || parts.any { it == ".." }) throw MuslRootfsException("Unsafe archive entry: $rawName")
+        var target = dest
+        for (p in parts) target = File(target, p)
+        if (!StoragePartitionManager.isWithinOrEqual(target, dest)) {
+            throw MuslRootfsException("Archive entry escapes staging dir: $rawName")
+        }
+        return target
+    }
+
+    private fun checkForbiddenPath(path: String) {
+        val lower = path.lowercase(Locale.ROOT)
+        if (lower.contains("ld-musl-") || lower.contains("alpine-release") || lower.contains("/alpine/")) {
+            throw MuslRootfsException("Refusing musl/Alpine rootfs entry: $path")
+        }
+    }
+
+    private fun extractZip(archive: File, dest: File) {
+        ZipInputStream(BufferedInputStream(archive.inputStream())).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                checkForbiddenPath(entry.name)
+                val target = safeTarget(dest, entry.name)
+                if (entry.isDirectory) {
+                    target.mkdirs()
+                } else {
+                    target.parentFile?.mkdirs()
+                    target.outputStream().buffered().use { zip.copyTo(it) }
+                }
+                zip.closeEntry()
+            }
+        }
+    }
+
+    private fun extractTar(input: InputStream, dest: File) {
+        input.use { stream ->
+            val header = ByteArray(512)
+            while (true) {
+                val read = readFully(stream, header)
+                if (read <= 0) break
+                if (read < 512) throw IOException("Truncated tar header")
+                if (header.all { it == 0.toByte() }) break
+
+                val name = cString(header, 0, 100)
+                val prefix = cString(header, 345, 155)
+                val fullName = if (prefix.isEmpty()) name else "$prefix/$name"
+                val size = parseOctal(header, 124, 12)
+                val typeFlag = header[156].toInt().toChar()
+                checkForbiddenPath(fullName)
+                val target = safeTarget(dest, fullName)
+                val isDirectory = typeFlag == '5' || fullName.endsWith("/")
+
+                if (isDirectory) {
+                    target.mkdirs()
+                } else if (typeFlag == '2') {
+                    val link = cString(header, 157, 100)
+                    target.parentFile?.mkdirs()
+                    runCatching { java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath()) }
+                } else if (typeFlag == '0' || typeFlag == '\u0000') {
+                    target.parentFile?.mkdirs()
+                    target.outputStream().buffered().use { out ->
+                        var remaining = size
+                        val buffer = ByteArray(64 * 1024)
+                        while (remaining > 0) {
+                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                            val n = stream.read(buffer, 0, toRead)
+                            if (n < 0) throw IOException("Truncated tar entry: $fullName")
+                            out.write(buffer, 0, n)
+                            remaining -= n
+                        }
+                    }
+                }
+                // Skip padding to 512-byte boundary.
+                val pad = ((512 - (size % 512)) % 512).toInt()
+                var skipped = 0L
+                while (skipped < pad) {
+                    val n = stream.skip(pad - skipped)
+                    if (n <= 0) {
+                        if (stream.read() < 0) break else skipped++
+                    } else skipped += n
+                }
+            }
+        }
+    }
+
+    private fun readFully(stream: InputStream, buffer: ByteArray): Int {
+        var total = 0
+        while (total < buffer.size) {
+            val n = stream.read(buffer, total, buffer.size - total)
+            if (n < 0) break
+            total += n
+        }
+        return total
+    }
+
+    private fun cString(buffer: ByteArray, offset: Int, length: Int): String {
+        var end = offset
+        while (end < offset + length && end < buffer.size && buffer[end] != 0.toByte()) end++
+        return String(buffer, offset, end - offset, Charsets.UTF_8).trim()
+    }
+
+    private fun parseOctal(buffer: ByteArray, offset: Int, length: Int): Long {
+        val text = cString(buffer, offset, length).trim().trim('\u0000')
+        if (text.isEmpty()) return 0
+        return text.toLongOrNull(8) ?: 0
+    }
+
+    private fun validateGlibcArm64(root: File) {
+        val forbidden = root.walkTopDown().firstOrNull {
+            it.name.lowercase(Locale.ROOT).startsWith("ld-musl-") || it.name == "alpine-release"
+        }
+        if (forbidden != null) throw MuslRootfsException("Refusing musl/Alpine rootfs: ${forbidden.name}")
+        val loader = root.walkTopDown().firstOrNull {
+            it.isFile && it.name.startsWith("ld-linux-aarch64")
+        } ?: throw RootfsVerificationException("Rootfs is not a glibc arm64 rootfs (no ld-linux-aarch64 loader)")
+        logger.debug("rootfs", "glibc loader located", mapOf("loader" to loader.relativeTo(root).path))
+    }
+}

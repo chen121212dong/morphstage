@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <title>MorphStage · 阶段 0 主舞台</title>
+  <link rel="stylesheet" href="./stage.css" />
+</head>
+<body>
+  <main class="stage-shell" data-stage="main-stage">
+    <header class="stage-header">
+      <div class="brand">
+        <span class="pulse-dot" id="ws-indicator" aria-hidden="true"></span>
+        <div>
+          <h1>MorphStage 主舞台</h1>
+          <p class="subtitle">阶段 0 · 心脏与眼睛基线（零遥测本地运行）</p>
+        </div>
+      </div>
+      <div class="pill" id="kernel-badge">内核连接中...</div>
+    </header>
+
+    <section class="grid">
+      <article class="card">
+        <h2>内核与协议状态</h2>
+        <dl class="kv">
+          <div><dt>状态</dt><dd id="status-state">—</dd></div>
+          <div><dt>版本</dt><dd id="status-version">—</dd></div>
+          <div><dt>运行平台</dt><dd id="status-platform">—</dd></div>
+          <div><dt>WebSocket</dt><dd id="status-ws">等待握手</dd></div>
+          <div><dt>热重载计数</dt><dd id="status-reloads">0</dd></div>
+          <div><dt>首屏 / 重载耗时</dt><dd id="status-timing">—</dd></div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <h2>Git 托管与存储分区</h2>
+        <dl class="kv">
+          <div><dt>分支</dt><dd id="git-branch">—</dd></div>
+          <div><dt>当前提交</dt><dd id="git-head">—</dd></div>
+          <div><dt>工作区状态</dt><dd id="git-clean">—</dd></div>
+          <div><dt>托管目录</dt><dd><code>/workspace/{plugins,shell}</code></dd></div>
+          <div><dt>持久化隔离</dt><dd><code>/data/</code> · <code>/home/user/</code></dd></div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <h2>主舞台原生桥骨架</h2>
+        <p class="hint">仅可塑主舞台注册受控桥；隔离浏览器物理无此接口。</p>
+        <div class="actions">
+          <button type="button" id="btn-bridge-ping">探测原生桥</button>
+          <button type="button" id="btn-statusbar-toggle">切换状态栏图标明暗</button>
+          <button type="button" id="btn-ws-ping">发送 WS 心跳</button>
+          <button type="button" id="btn-refresh-status">刷新内核状态</button>
+        </div>
+        <pre class="log-box" id="event-log" aria-live="polite">主舞台已初始化，等待事件...</pre>
+      </article>
+    </section>
+  </main>
+
+  <script src="./stage.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "id": "builtin.default-stage",
+  "name": "MorphStage Default Stage (Stage 0)",
+  "version": "0.1.0-stage0",
+  "slots": ["stage.fullscreen"],
+  "permissions": ["stage.status-bar", "stage.metrics", "kernel.readonly"],
+  "entry": "index.html"
+}

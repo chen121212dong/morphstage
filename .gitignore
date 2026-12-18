@@ -1,0 +1,35 @@
+# Local runtime & diagnostics
+.morphstage-runtime/
+*.log
+*.jsonl
+*.part
+
+# Android / Gradle build outputs & local machine config
+android/local.properties
+android/.gradle/
+android/build/
+android/*/build/
+android/.idea/
+android/*.iml
+android/captures/
+android/.cxx/
+android/.externalNativeBuild/
+
+# Signing keys & secrets (NEVER commit credentials)
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+local.secrets.properties
+
+# Node / OS / Editor artifacts
+node_modules/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+__pycache__/
+*.pyc

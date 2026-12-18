@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""
+MorphStage Stage 0 Compliance & Architectural Boundary Auditor (AC-0-10, AC-R-02, AC-G-01).
+
+Audits:
+1. License files: root LICENSE (MIT) and THIRD_PARTY_NOTICES.md (PRoot GPL-2.0 section).
+2. Zero Telemetry (AC-0-10): no telemetry/analytics SDKs or external CDN links in offline assets.
+3. Forbidden Source / Runtime Guardrails (AC-R-02): no dsh-go AGPL source code, no musl/Alpine rootfs URLs.
+4. Platform Independence (AC-G-01): /linux-kernel/src/ has zero Android API imports.
+5. Android Module Dependency Direction & Packaging (AC-G-01, AC-0-04): when /android/ exists,
+   verifies module dependency rules, arm64-v8a ABI filter, and useLegacyPackaging = true.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+from typing import List
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+TELEMETRY_PATTERNS = [
+    re.compile(r"\b(sentry\.io|mixpanel|amplitude|posthog|segment\.io|appsflyer)\b", re.I),
+    re.compile(r"\b(google-analytics|firebase-analytics|firebase-crashlytics|com\.tencent\.bugly|com\.umeng)\b", re.I),
+]
+
+ANDROID_API_PATTERN = re.compile(r"\b(android\.|androidx\.|dalvik\.|com\.android\.)")
+EXTERNAL_URL_PATTERN = re.compile(r"https?://(?!127\.0\.0\.1|localhost)", re.I)
+FORBIDDEN_ALPINE_URL_PATTERN = re.compile(r"https?://[^\s\"']*(alpinelinux|alpine-minirootfs|musl)[^\s\"']*", re.I)
+FORBIDDEN_DSH_GO_PATTERN = re.compile(r"\b(github\.com/[^/\s]+/dsh-go|package\s+dshgo)\b", re.I)
+
+
+def iter_source_files(base_dir: Path, suffixes: tuple[str, ...]) -> List[Path]:
+    if not base_dir.exists():
+        return []
+    files: List[Path] = []
+    for root, dirs, names in os.walk(base_dir):
+        dirs[:] = [d for d in dirs if d not in {".git", ".gradle", "build", "node_modules", ".idea"}]
+        for name in names:
+            if name.endswith(suffixes):
+                files.append(Path(root) / name)
+    return sorted(files)
+
+
+def audit_licenses(errors: List[str]) -> None:
+    license_file = REPO_ROOT / "LICENSE"
+    notices_file = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
+
+    if not license_file.is_file():
+        errors.append("Missing root LICENSE file")
+    else:
+        text = license_file.read_text(encoding="utf-8", errors="replace")
+        if "MIT License" not in text:
+            errors.append("Root LICENSE does not declare MIT License")
+
+    if not notices_file.is_file():
+        errors.append("Missing root THIRD_PARTY_NOTICES.md")
+    else:
+        text = notices_file.read_text(encoding="utf-8", errors="replace")
+        if "PRoot" not in text or "GPL-2.0" not in text:
+            errors.append("THIRD_PARTY_NOTICES.md must include independent PRoot GPL-2.0 section")
+
+
+def audit_linux_kernel(errors: List[str]) -> None:
+    kernel_src = REPO_ROOT / "linux-kernel" / "src"
+    files = iter_source_files(kernel_src, (".ts", ".js", ".mjs", ".json"))
+    if not files:
+        errors.append("Missing /linux-kernel/src/ source files")
+        return
+
+    for path in files:
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if ANDROID_API_PATTERN.search(content):
+            errors.append(f"[AC-G-01] Android API reference found in platform-agnostic kernel: {path}")
+        for pat in TELEMETRY_PATTERNS:
+            if pat.search(content):
+                errors.append(f"[AC-0-10] Telemetry reference found in {path}: {pat.pattern}")
+        if FORBIDDEN_DSH_GO_PATTERN.search(content):
+            errors.append(f"[AC-R-02] Forbidden dsh-go AGPL source reference found in {path}")
+        if FORBIDDEN_ALPINE_URL_PATTERN.search(content):
+            errors.append(f"[AC-R-02] Forbidden musl/Alpine rootfs URL found in {path}")
+
+
+def audit_builtin_stage(errors: List[str]) -> None:
+    stage_dir = REPO_ROOT / "plugins-builtin" / "default-stage"
+    files = iter_source_files(stage_dir, (".html", ".css", ".js", ".json"))
+    if not files:
+        errors.append("Missing /plugins-builtin/default-stage/ files")
+        return
+
+    for path in files:
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if EXTERNAL_URL_PATTERN.search(content):
+            errors.append(f"[AC-0-10] External URL found in offline built-in stage asset: {path}")
+        for pat in TELEMETRY_PATTERNS:
+            if pat.search(content):
+                errors.append(f"[AC-0-10] Telemetry reference found in {path}")
+
+
+def audit_android(errors: List[str], warnings: List[str]) -> None:
+    android_dir = REPO_ROOT / "android"
+    if not android_dir.exists():
+        warnings.append("/android/ directory not yet present (skipped Android-side static checks)")
+        return
+
+    # Scan Kotlin/Java/Gradle sources for telemetry & forbidden URLs
+    src_files = iter_source_files(android_dir, (".kt", ".java", ".kts", ".xml"))
+    for path in src_files:
+        # Skip unit tests when checking negative test fixtures
+        if "/test/" in path.as_posix() or "/androidTest/" in path.as_posix():
+            continue
+        content = path.read_text(encoding="utf-8", errors="replace")
+        for pat in TELEMETRY_PATTERNS:
+            if pat.search(content):
+                errors.append(f"[AC-0-10] Telemetry dependency/reference in {path}")
+        if FORBIDDEN_DSH_GO_PATTERN.search(content):
+            errors.append(f"[AC-R-02] Forbidden dsh-go AGPL reference in {path}")
+        if FORBIDDEN_ALPINE_URL_PATTERN.search(content):
+            errors.append(f"[AC-R-02] Forbidden musl/Alpine rootfs URL in {path}")
+
+    # Module dependency direction check (AC-G-01)
+    core_runtime_gradle = android_dir / "core-runtime" / "build.gradle.kts"
+    if core_runtime_gradle.is_file():
+        text = core_runtime_gradle.read_text(encoding="utf-8", errors="replace")
+        for forbidden in (":ui-browser", ":app", ":core-automation"):
+            if f'"{forbidden}"' in text or f"'{forbidden}'" in text:
+                errors.append(f"[AC-G-01] :core-runtime must NOT depend on {forbidden}")
+
+    core_auto_gradle = android_dir / "core-automation" / "build.gradle.kts"
+    if core_auto_gradle.is_file():
+        text = core_auto_gradle.read_text(encoding="utf-8", errors="replace")
+        for forbidden in (":ui-browser", ":app"):
+            if f'"{forbidden}"' in text or f"'{forbidden}'" in text:
+                errors.append(f"[AC-G-01] :core-automation must NOT depend on {forbidden}")
+
+    app_gradle = android_dir / "app" / "build.gradle.kts"
+    if app_gradle.is_file():
+        text = app_gradle.read_text(encoding="utf-8", errors="replace")
+        if "arm64-v8a" not in text:
+            errors.append("[AC-0-04] :app/build.gradle.kts must restrict ABI to arm64-v8a")
+        if "useLegacyPackaging" not in text:
+            errors.append("[AC-0-04] :app/build.gradle.kts must set useLegacyPackaging = true")
+
+
+def main() -> int:
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    audit_licenses(errors)
+    audit_linux_kernel(errors)
+    audit_builtin_stage(errors)
+    audit_android(errors, warnings)
+
+    for warn in warnings:
+        print(f"WARN: {warn}")
+
+    if errors:
+        print(f"COMPLIANCE AUDIT FAILED ({len(errors)} issue(s)):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print("COMPLIANCE AUDIT PASSED (AC-0-10 zero telemetry, AC-R-02 license/guardrails, AC-G-01 boundaries)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
