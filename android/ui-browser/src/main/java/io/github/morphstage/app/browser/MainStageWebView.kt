@@ -29,6 +29,7 @@ class MainStageWebView(
     private val kernelClientProvider: () -> KernelClient?,
     private val logger: DiagnosticsLogger?,
     private val metrics: StartupMetricsTracker?,
+    private val onStatusBarStyleChanged: ((Boolean) -> Unit)? = null,
 ) : WebView(context) {
 
     private val bridge: MorphStageBridge
@@ -70,6 +71,7 @@ class MainStageWebView(
             metrics = metrics,
             onStageReload = { reloadStage("bridge-request") },
             onRestartProotRequested = { logger?.warn("bridge", "PRoot restart requested from stage bridge") },
+            onStatusBarStyleChanged = onStatusBarStyleChanged,
         )
         addJavascriptInterface(bridge, MorphStageBridge.JS_NAME)
         CookieManager.getInstance().setAcceptCookie(true)

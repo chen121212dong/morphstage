@@ -159,6 +159,7 @@ class ProotLauncher(
     }
 
     fun defaultBindings(): List<MountBinding> = listOf(
+        MountBinding(partitions.workspace, "/workspace"),
         MountBinding(partitions.plugins, "/workspace/plugins"),
         MountBinding(partitions.shell, "/workspace/shell"),
         MountBinding(partitions.data, "/data"),
@@ -192,9 +193,13 @@ class ProotLauncher(
             putAll(config.environment)
             put("PROOT_TMP_DIR", File(partitions.downloads, "tmp").apply { mkdirs() }.absolutePath)
             put("HOME", "/home/user")
-            put("MORPHSTAGE_DATA_DIR", "/data")
+            put("MORPHSTAGE_ROOTFS_DIR", "/runtime/rootfs-base")
+            put("MORPHSTAGE_WORKSPACE_DIR", "/workspace")
             put("MORPHSTAGE_PLUGINS_DIR", "/workspace/plugins")
             put("MORPHSTAGE_SHELL_DIR", "/workspace/shell")
+            put("MORPHSTAGE_DATA_DIR", "/data")
+            put("MORPHSTAGE_HOME_DIR", "/home/user")
+            put("MORPHSTAGE_DIAGNOSTICS_DIR", "/diagnostics")
         }
         val tail = java.util.Collections.synchronizedList(mutableListOf<String>())
         try {

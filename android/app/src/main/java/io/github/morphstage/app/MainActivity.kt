@@ -35,7 +35,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         configureOriginOsHighRefresh()
         recordDeviceBaseline()
-        attachStageReloadListener()
         kernelClient = app.runtime.createKernelClient()
 
         val actions = RescueActions(app.runtime, app.automation) { kernelClient }
@@ -63,6 +62,11 @@ class MainActivity : ComponentActivity() {
                         kernelClientProvider = { kernelClient },
                         logger = app.runtime.logger,
                         metrics = app.runtime.metrics,
+                        onStatusBarStyleChanged = { darkIcons ->
+                            runOnUiThread {
+                                EdgeToEdgeDisplayController.applyStatusBarIconStyle(window, darkIcons)
+                            }
+                        },
                     ).also { webView ->
                         stageWebView = webView
                         webView.registerMainStageBridges()
@@ -83,15 +87,6 @@ class MainActivity : ComponentActivity() {
                 onRollback = { actions.rollbackGit() },
                 onExport = { actions.exportDiagnostics() },
             )
-        }
-    }
-
-    /** Receives kernel stage.reload events and asks the WebView to hot-reload. */
-    private fun attachStageReloadListener() {
-        kernelClient?.addEventListener { event ->
-            if (event.type == "stage.reload") {
-                runOnUiThread { stageWebView?.reloadStage("kernel-event") }
-            }
         }
     }
 
