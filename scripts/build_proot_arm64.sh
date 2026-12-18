@@ -197,7 +197,7 @@ pushd "${PROOT_SRC}/src" >/dev/null
 # Note triple-escaped quotes on VERSION so the string literal survives make's /bin/sh expansion.
 PROOT_UNBUNDLE_LOADER="/usr/libexec/proot" \
 CPPFLAGS="-DARG_MAX=131072 -DVERSION=\\\"${PROOT_VERSION}\\\" -I${WORK_DIR}/prefix/include" \
-CFLAGS="-O2 -fPIE -I${WORK_DIR}/prefix/include" \
+CFLAGS="-O2 -fPIE -I${WORK_DIR}/prefix/include -Wno-error=implicit-function-declaration -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion" \
 LDFLAGS="-pie -L${WORK_DIR}/prefix/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,-z,noexecstack" \
 LOADER_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
   make -f GNUmakefile -j"$(nproc)" V=1 proot
