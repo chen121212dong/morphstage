@@ -152,6 +152,26 @@ cat <<'EOF' > replace.h
 #ifndef unlikely
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #endif
+#ifndef __STRING
+#define __STRING(x) #x
+#endif
+#ifndef __STRINGSTRING
+#define __STRINGSTRING(x) __STRING(x)
+#endif
+#ifndef __LINESTR__
+#define __LINESTR__ __STRINGSTRING(__LINE__)
+#endif
+#ifndef __location__
+#define __location__ __FILE__ ":" __LINESTR__
+#endif
+static inline void *morphstage_memset_explicit(void *s, int c, size_t n) {
+  volatile unsigned char *p = (volatile unsigned char *)s;
+  while (n--) *p++ = (unsigned char)c;
+  return s;
+}
+#ifndef memset_explicit
+#define memset_explicit morphstage_memset_explicit
+#endif
 #endif
 EOF
 

@@ -136,7 +136,13 @@ jobs:
             NDK_DIR="${ANDROID_SDK_DIR}/ndk/27.2.12479018"
           fi
           chmod +x scripts/build_proot_arm64.sh scripts/fetch_proot_arm64.sh
-          ANDROID_NDK_HOME="${NDK_DIR}" ./scripts/build_proot_arm64.sh --out dist-proot-arm64
+          if ! ANDROID_NDK_HOME="${NDK_DIR}" ./scripts/build_proot_arm64.sh --out dist-proot-arm64 > /tmp/proot-build.log 2>&1; then
+            cat /tmp/proot-build.log
+            TAIL="$(tail -n 20 /tmp/proot-build.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=PRoot cross-compile failed::${TAIL}"
+            exit 1
+          fi
+          cat /tmp/proot-build.log
 
       - name: Stage real 16 KB arm64 PRoot binaries into jniLibs
         run: |
