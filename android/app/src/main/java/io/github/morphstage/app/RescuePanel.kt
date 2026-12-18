@@ -48,6 +48,7 @@ fun RescuePanel(
     var statusLine by remember { mutableStateOf("原生急救面板就绪（白屏可用）") }
     var diagnostics by remember { mutableStateOf(actions.diagnosticsText()) }
     var metrics by remember { mutableStateOf(actions.metricsText()) }
+    var exitSnapshot by remember { mutableStateOf(actions.prootExitSnapshot()) }
     // Only automatically open the rescue panel when boot failed; a successful boot stays full-screen.
     var expanded by remember { mutableStateOf(bootError != null) }
     LaunchedEffect(bootError, bootReady) {
@@ -55,6 +56,7 @@ fun RescuePanel(
         else if (bootReady) expanded = false
         diagnostics = actions.diagnosticsText()
         metrics = actions.metricsText()
+        exitSnapshot = actions.prootExitSnapshot()
     }
 
     Box(modifier = modifier, contentAlignment = Alignment.BottomCenter) {
@@ -78,6 +80,9 @@ fun RescuePanel(
                     } else if (bootMessage != null) {
                         Text(bootMessage, color = Color(0xFFB8E0FF))
                     }
+                    if (exitSnapshot != null) {
+                        Text(exitSnapshot!!, color = Color(0xFFFFC857))
+                    }
                     Text(statusLine, color = Color(0xFFB8E0FF))
                     Text(actions.automationStatusLine(), color = Color(0xFF9BD4A0))
 
@@ -87,7 +92,10 @@ fun RescuePanel(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { onReloadWebView(); statusLine = "WebView 重载已请求" }) { Text("重载 WebView") }
-                        OutlinedButton(onClick = { diagnostics = actions.diagnosticsText() }) { Text("刷新诊断") }
+                        OutlinedButton(onClick = {
+                            diagnostics = actions.diagnosticsText()
+                            exitSnapshot = actions.prootExitSnapshot()
+                        }) { Text("刷新诊断") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {

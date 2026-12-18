@@ -72,4 +72,20 @@ class RescueActions(
         val tracker: StartupMetricsTracker = runtime.metrics
         return tracker.toJson()
     }
+
+    /**
+     * Immutable snapshot of the last PRoot exit. Shown separately from the rolling log so a
+     * health-poll flood or later entries can never push the real exit reason off screen.
+     */
+    fun prootExitSnapshot(): String? {
+        val exit = runtime.proot.lastExit() ?: return null
+        val tail = exit.stderrTail.takeLast(5).filter { it.isNotBlank() }
+        return buildString {
+            append("PRoot 退出快照：exitCode=").append(exit.exitCode)
+            exit.signalName?.let { append("，signal=").append(it) }
+            if (tail.isNotEmpty()) {
+                append("\n").append(tail.joinToString("\n"))
+            }
+        }
+    }
 }

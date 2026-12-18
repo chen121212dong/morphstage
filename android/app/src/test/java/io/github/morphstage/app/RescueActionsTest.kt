@@ -72,4 +72,10 @@ class RescueActionsTest {
         val msg = rescue.restartProot()
         assertTrue(msg.contains("STOPPED"))
     }
+
+    @Test fun prootExitSnapshotIsNullWithoutExit() {
+        val services = runtime()
+        val rescue = RescueActions(services, Stage0DegradedAutomationController()) { null }
+        org.junit.Assert.assertNull(rescue.prootExitSnapshot())
+    }
 }
