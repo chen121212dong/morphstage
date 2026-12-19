@@ -24,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '24'
 
@@ -73,7 +73,7 @@ jobs:
     needs: kernel-and-compliance
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup JDK 21
         uses: actions/setup-java@v5
@@ -116,7 +116,7 @@ jobs:
             "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_DIR}" --install "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle caching
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
@@ -148,7 +148,7 @@ jobs:
 
       - name: Cache compiled 16 KB arm64 PRoot binaries
         id: cache-proot
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: dist-proot-arm64
           key: proot-arm64-16kb-${{ runner.os }}-${{ steps.resolve-ndk.outputs.ndk_ver }}-${{ hashFiles('scripts/build_proot_arm64.sh') }}
@@ -217,7 +217,7 @@ jobs:
           cat dist-stage0/SHA256SUMS.txt
 
       - name: Upload Stage 0 APK & checksums artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: morphstage-stage0-arm64-debug
           path: dist-stage0/
@@ -225,7 +225,7 @@ jobs:
 
       - name: Upload Android unit test reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: android-unit-test-reports
           path: |
@@ -244,13 +244,13 @@ jobs:
       contents: write
     steps:
       - name: Download staged release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: morphstage-stage0-arm64-debug
           path: dist-stage0
 
       - name: Create GitHub Release on version tag
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist-stage0/morphstage-stage0-arm64-debug.apk

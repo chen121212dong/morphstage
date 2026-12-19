@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install build dependencies
         run: |
@@ -51,7 +51,7 @@ jobs:
           ./scripts/build_proot_arm64.sh --out dist-proot-arm64
 
       - name: Upload PRoot binaries & GPL-2.0 source artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: morphstage-proot-arm64-16kb
           path: dist-proot-arm64/
@@ -59,7 +59,7 @@ jobs:
 
       - name: Publish PRoot Release (optional)
         if: ${{ inputs.publish_release == true }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: stage0-proot-v1
           name: Stage 0 arm64-v8a PRoot (16 KB, GPL-2.0)
