@@ -58,6 +58,8 @@ data class KernelCommitResult(val committed: Boolean, val hash: String?, val mes
 
 data class KernelRollbackResult(val rolledBack: Boolean, val previousCommit: String?, val currentCommit: String?)
 
+data class KernelShutdownResult(val ok: Boolean, val pid: Long, val shuttingDown: Boolean)
+
 data class KernelCallResult<T>(
     val success: Boolean,
     val value: T? = null,
@@ -263,12 +265,14 @@ class KernelClient(
     }
 
     /** Requests graceful kernel shutdown via Bearer-only POST /api/v1/shutdown. */
-    fun shutdown(): KernelCallResult<JsonObject> {
+    fun shutdown(): KernelCallResult<KernelShutdownResult> {
         val r = execute(authorizedRequest("/api/v1/shutdown")
             .post("{}".toRequestBody(JSON_MEDIA)).build(), quiet = true)
         val obj = r.value?.takeIf { it.isJsonObject }?.asJsonObject
             ?: return KernelCallResult(false, null, r.error ?: "Invalid shutdown payload", r.statusCode)
-        return KernelCallResult(true, obj, null, r.statusCode)
+        return KernelCallResult(true, KernelShutdownResult(
+            ok = obj.bool("ok"), pid = obj.long("pid"), shuttingDown = obj.bool("shuttingDown"),
+        ), null, r.statusCode)
     }
 
     /** Mints an HttpOnly stage session cookie so the WebView can load /stage/ with only the cookie. */

@@ -144,8 +144,8 @@ class KernelClientTest {
         }.use { server ->
             val result = newClient(server.port).shutdown()
             assertTrue(result.success)
-            assertEquals(true, result.value!!.get("shuttingDown").asBoolean)
-            assertEquals(1833L, result.value!!.get("pid").asLong)
+            assertEquals(true, result.value!!.shuttingDown)
+            assertEquals(1833L, result.value!!.pid)
         }
     }
 
