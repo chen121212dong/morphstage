@@ -24,6 +24,7 @@ describe('HTTP/WebSocket Auth Token & Protocol (AC-0-05)', () => {
         ['POST', '/api/v1/git/rollback'],
         ['GET', '/api/v1/diagnostics'],
         ['POST', '/api/v1/stage/session'],
+        ['POST', '/api/v1/shutdown'],
         ['GET', '/stage/'],
       ];
 

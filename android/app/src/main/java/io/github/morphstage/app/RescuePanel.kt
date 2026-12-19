@@ -133,6 +133,7 @@ fun RescuePanel(
                                             scope.launch(Dispatchers.Main) {
                                                 statusLine = if (ok) "PRoot 已重启" else "PRoot 重启失败：$msg"
                                                 busy = null
+                                                refreshSnapshots()
                                             }
                                         }
                                     }.onFailure { t ->
@@ -150,6 +151,7 @@ fun RescuePanel(
                                         }
                                         statusLine = message
                                         busy = null
+                                        refreshSnapshots()
                                     }
                                 }
                             },

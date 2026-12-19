@@ -58,12 +58,9 @@ class MainActivity : ComponentActivity() {
             kernelProvider = { app.kernelClient },
             onForceRestart = {
                 app.forceRestartRuntime { ok, msg ->
-                    if (ok && !isFinishing && !isDestroyed) mainHandler.post {
-                        localStageLoaded = false
-                        stageWebView?.reloadStage("force-restart")
-                    }
-                    if (!ok) mainHandler.post {
-                        lastStageError = msg.ifBlank { "PRoot 重启失败" }
+                    onRestartCompleted(ok, "rescue-sync-restart")
+                    if (!ok) {
+                        app.runtime.logger.warn("rescue", "Force restart failed: $msg")
                     }
                 }
                 "PRoot 已请求重启"

@@ -63,7 +63,13 @@ class RescueActions(
             if (result != null && result.success) {
                 val rollback = result.value
                 return if (rollback?.rolledBack == true) {
-                    "Git 已回滚：${rollback.previousCommit?.take(8)} → ${rollback.currentCommit?.take(8)}"
+                    val prev = rollback.previousCommit?.take(8)
+                    val curr = rollback.currentCommit?.take(8)
+                    if (!prev.isNullOrBlank() && prev == curr) {
+                        "Git 当前已位于首个提交（$curr），无可回退的历史提交"
+                    } else {
+                        "Git 已回滚：$prev → $curr"
+                    }
                 } else {
                     "Git 回滚未执行：${result.error ?: "内核未返回回滚结果"}"
                 }

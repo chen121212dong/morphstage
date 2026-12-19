@@ -17,9 +17,17 @@ class RuntimeServices(
     /**
      * Process-stable kernel auth token. The PRoot kernel is started with this token and keeps
      * running across Activity recreation; a fresh random token per client would make every
-     * health check and stage session fail after rotation.
+     * health check and stage session fail after rotation. Rotated only during an explicit
+     * forced PRoot restart so a stale orphaned kernel can never pass the new health check.
      */
-    val kernelToken: String = KernelClient.generateToken()
+    @Volatile var kernelToken: String = KernelClient.generateToken()
+        private set
+
+    fun rotateKernelToken(): String {
+        val next = KernelClient.generateToken()
+        kernelToken = next
+        return next
+    }
 
     fun createKernelClient(baseUrl: String = KernelClient.DEFAULT_BASE_URL, token: String? = null): KernelClient =
         KernelClient(baseUrl = baseUrl, authToken = token ?: kernelToken, logger = logger)

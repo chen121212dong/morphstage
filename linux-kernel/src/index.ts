@@ -18,7 +18,12 @@ async function main(): Promise<void> {
     })}\n`
   );
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     kernel.logger.info('lifecycle', 'Received shutdown signal', { signal });
     try {
       await kernel.stop();
@@ -27,6 +32,7 @@ async function main(): Promise<void> {
     }
   };
 
+  kernel.setShutdownHandler(() => void shutdown('HTTP_SHUTDOWN'));
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
   // Windows Ctrl+Break graceful shutdown support (Stage 4 desktop portability)

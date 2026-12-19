@@ -65,6 +65,10 @@ class RuntimeBootstrapper(
     private val dnsServersProvider: () -> List<String> = { emptyList() },
     private val guestUidProvider: () -> Int = { -1 },
     private val forceReinstallRuntime: Boolean = false,
+    private val previousKernelPid: Long? = null,
+    private val healthPidProvider: (KernelClient) -> Long? = { client ->
+        client.health(quiet = true).takeIf { it.success && it.value?.ok == true }?.value?.pid
+    },
 ) {
     fun run(): BootResult {
         var stage = BootStage.INSTALL_ASSETS
@@ -327,26 +331,53 @@ class RuntimeBootstrapper(
     }
 
     private fun waitForHealth(client: KernelClient): String? {
+        var lastStalePid: Long? = null
         repeat(healthPollAttempts.coerceAtLeast(1)) { attempt ->
-            if (healthCheck(client)) return null
+            val stateBefore = launcher.state()
+            if (stateBefore == ProotState.FAILED || stateBefore == ProotState.STOPPED) {
+                return formatExitFailure(stateBefore)
+            }
+            if (healthCheck(client)) {
+                val stateAfter = launcher.state()
+                if (stateAfter == ProotState.FAILED || stateAfter == ProotState.STOPPED) {
+                    return formatExitFailure(stateAfter)
+                }
+                if (previousKernelPid != null) {
+                    val observedPid = runCatching { healthPidProvider(client) }.getOrNull()
+                    if (observedPid == null || observedPid == previousKernelPid) {
+                        lastStalePid = observedPid
+                        if (attempt < healthPollAttempts - 1) runCatching { sleep(healthPollIntervalMs) }
+                        return@repeat
+                    }
+                }
+                return null
+            }
             val state = launcher.state()
             if (state == ProotState.FAILED || state == ProotState.STOPPED) {
-                val exit = launcher.lastExit()
-                val details = buildList {
-                    exit?.let { add("exitCode=${it.exitCode}") }
-                    exit?.signalName?.let { add("signal=$it") }
-                    val tail = exit?.stderrTail?.takeLast(5)?.filter { it.isNotBlank() }.orEmpty()
-                    if (tail.isNotEmpty()) add("stderr=${tail.joinToString(" | ")}")
-                }.joinToString(", ")
-                return if (details.isEmpty()) {
-                    "内核进程已退出（state=$state），未通过健康检查"
-                } else {
-                    "内核进程已退出（$details）"
-                }
+                return formatExitFailure(state)
             }
             if (attempt < healthPollAttempts - 1) runCatching { sleep(healthPollIntervalMs) }
         }
-        return "内核未在预期时间内就绪（token/端口或 Node 启动失败）"
+        return if (lastStalePid != null) {
+            "检测到旧内核进程（PID $lastStalePid）仍占用端口，新内核未接管"
+        } else {
+            "内核未在预期时间内就绪（token/端口或 Node 启动失败）"
+        }
+    }
+
+    private fun formatExitFailure(state: ProotState): String {
+        val exit = launcher.lastExit()
+        val details = buildList {
+            exit?.let { add("exitCode=${it.exitCode}") }
+            exit?.signalName?.let { add("signal=$it") }
+            val tail = exit?.stderrTail?.takeLast(5)?.filter { it.isNotBlank() }.orEmpty()
+            if (tail.isNotEmpty()) add("stderr=${tail.joinToString(" | ")}")
+        }.joinToString(", ")
+        return if (details.isEmpty()) {
+            "内核进程已退出（state=$state），未通过健康检查"
+        } else {
+            "内核进程已退出（$details）"
+        }
     }
 
     /** Supports both the bundled kernel (index.js) and the raw TypeScript source tree. */

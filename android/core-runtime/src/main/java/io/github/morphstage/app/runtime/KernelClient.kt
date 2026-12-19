@@ -262,6 +262,15 @@ class KernelClient(
         return KernelCallResult(true, obj, null, r.statusCode)
     }
 
+    /** Requests graceful kernel shutdown via Bearer-only POST /api/v1/shutdown. */
+    fun shutdown(): KernelCallResult<JsonObject> {
+        val r = execute(authorizedRequest("/api/v1/shutdown")
+            .post("{}".toRequestBody(JSON_MEDIA)).build(), quiet = true)
+        val obj = r.value?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return KernelCallResult(false, null, r.error ?: "Invalid shutdown payload", r.statusCode)
+        return KernelCallResult(true, obj, null, r.statusCode)
+    }
+
     /** Mints an HttpOnly stage session cookie so the WebView can load /stage/ with only the cookie. */
     fun createStageSession(): KernelCallResult<JsonObject> {
         val r = execute(authorizedRequest("/api/v1/stage/session")

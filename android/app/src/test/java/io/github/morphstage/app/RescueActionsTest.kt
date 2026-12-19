@@ -125,4 +125,24 @@ class RescueActionsTest {
         assertTrue(message.contains("Git 已回滚"))
         assertTrue(message.contains("abcdef12"))
     }
+
+    @Test fun rollbackSingleCommitReportsAlreadyAtInitialCommit() {
+        val services = runtime()
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val body = "{\"rolledBack\":true,\"previousCommit\":\"27139dde45aa\",\"currentCommit\":\"27139dde45aa\"}"
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val kernel = KernelClient("http://127.0.0.1:18765", "e".repeat(64), http)
+        val rescue = RescueActions(services, Stage0DegradedAutomationController()) { kernel }
+        val message = rescue.rollbackGit()
+        assertTrue(message.contains("首个提交"))
+        assertTrue(message.contains("27139dde"))
+    }
 }

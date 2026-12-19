@@ -135,6 +135,20 @@ class KernelClientTest {
         }
     }
 
+    @Test fun shutdownUsesPostWithBearerHeader() {
+        TestHttpServer { req ->
+            assertEquals("POST", req.method)
+            assertEquals("/api/v1/shutdown", req.path)
+            assertEquals("Bearer $token", req.headers["authorization"])
+            TestHttpResponse(body = "{\"ok\":true,\"pid\":1833,\"shuttingDown\":true}".toByteArray())
+        }.use { server ->
+            val result = newClient(server.port).shutdown()
+            assertTrue(result.success)
+            assertEquals(true, result.value!!.get("shuttingDown").asBoolean)
+            assertEquals(1833L, result.value!!.get("pid").asLong)
+        }
+    }
+
     @Test fun parsesUnifiedEventEnvelopeAndHandlesStageReload() {
         val client = newClient(1)
         val events = mutableListOf<KernelEvent>()

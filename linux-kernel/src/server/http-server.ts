@@ -40,6 +40,8 @@ export class MorphStageKernelServer {
   private readonly server: http.Server;
   private readonly startedAtMs: number;
   private boundInfo: StartedKernelInfo | null = null;
+  private onShutdownRequested: (() => void) | null = null;
+  private shutdownScheduled = false;
 
   constructor(config: KernelConfig) {
     this.config = config;
@@ -168,6 +170,10 @@ export class MorphStageKernelServer {
 
   public getBoundInfo(): StartedKernelInfo | null {
     return this.boundInfo;
+  }
+
+  public setShutdownHandler(handler: () => void): void {
+    this.onShutdownRequested = handler;
   }
 
   public getAllowedOrigins(): ReadonlySet<string> {
@@ -390,6 +396,26 @@ export class MorphStageKernelServer {
           const rawLimit = parsedUrl.searchParams.get('limit') ?? '50';
           const limit = Number.parseInt(rawLimit, 10) || 50;
           this.sendJson(res, 200, this.logger.getSnapshot(limit));
+          return;
+        }
+
+        if (pathname === '/api/v1/shutdown' && method === 'POST') {
+          this.logger.info('lifecycle', 'Received authenticated shutdown request', { pid: process.pid });
+          const triggerShutdown = () => {
+            if (this.shutdownScheduled) {
+              return;
+            }
+            this.shutdownScheduled = true;
+            setImmediate(() => {
+              if (this.onShutdownRequested) {
+                this.onShutdownRequested();
+              } else {
+                void this.stop();
+              }
+            });
+          };
+          res.once('finish', triggerShutdown);
+          this.sendJson(res, 200, { ok: true, pid: process.pid, shuttingDown: true }, { Connection: 'close' });
           return;
         }
 

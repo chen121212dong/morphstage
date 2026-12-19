@@ -92,13 +92,32 @@ class MorphStageApplication : Application() {
             var message = ""
             try {
                 runtime.logger.info("bootstrap", "Force restarting PRoot from rescue panel")
-                runCatching { runtime.proot.stop(1500) }
-                // Drop the old client's reconnect loop, then create a fresh one so the
-                // restarted kernel gets a clean WebSocket handshake.
-                runCatching { kernelClient.close() }
+                val oldClient = kernelClient
+                val oldHealth = runCatching {
+                    oldClient.health(quiet = true).takeIf { it.success && it.value?.ok == true }?.value
+                }.getOrNull()
+                val oldPid = oldHealth?.pid
+                // Stop the old WebSocket reconnect loop first, then gracefully shut down the old
+                // Node kernel (and fall back to signaling oldPid) before releasing PRoot.
+                runCatching { oldClient.close() }
+                val stopError = terminatePreviousKernel(oldClient, oldPid, KernelClient.DEFAULT_PORT)
+                if (stopError != null) {
+                    runtime.logger.error("bootstrap", "Force restart aborted; old kernel still alive", mapOf(
+                        "oldPid" to (oldPid ?: -1L),
+                        "error" to stopError,
+                    ))
+                    publish(BootUiState(progress = bootUiState.progress, error = stopError, ready = false))
+                    message = stopError
+                    return@Thread
+                }
+                // Rotate auth token per forced restart so no stale orphaned process can satisfy
+                // the new generation's health check even in a race.
+                runtime.rotateKernelToken()
                 kernelClient = runtime.createKernelClient()
                 restartRequested = false
-                val result = runCatching { createBootstrapper(forceReinstallRuntime = true).run() }.getOrElse { t ->
+                val result = runCatching {
+                    createBootstrapper(forceReinstallRuntime = true, previousKernelPid = oldPid).run()
+                }.getOrElse { t ->
                     BootResult(false, BootStage.START_PROOT, t.message ?: t.javaClass.simpleName)
                 }
                 if (result.ready) {
@@ -169,7 +188,61 @@ class MorphStageApplication : Application() {
             ?: emptyList()
     }.getOrDefault(emptyList())
 
-    private fun createBootstrapper(forceReinstallRuntime: Boolean = false): RuntimeBootstrapper {
+    /**
+     * Ensures the previous PRoot tracer AND its child Node kernel have released the loopback port.
+     * Returns null when stopped/unreachable, or a descriptive error if the old kernel stays alive.
+     */
+    private fun terminatePreviousKernel(oldClient: KernelClient, oldPid: Long?, port: Int): String? {
+        if (oldPid != null) {
+            runCatching { oldClient.shutdown() }
+        }
+        runCatching { runtime.proot.stop(1500) }
+        if (oldPid == null) {
+            return null
+        }
+        if (waitUntilKernelStopped(oldClient, maxAttempts = 15, intervalMs = 100L)) {
+            return null
+        }
+        // Fallback for older kernels without POST /api/v1/shutdown or orphaned PRoot children.
+        // PRoot runs under the same Android app UID, so signaling oldPid requires no root/Shizuku.
+        if (oldPid > 0L && oldPid <= Int.MAX_VALUE && oldPid.toInt() != Process.myPid()) {
+            val currentPid = runCatching {
+                oldClient.health(quiet = true).takeIf { it.success && it.value?.ok == true }?.value?.pid
+            }.getOrNull()
+            if (currentPid == oldPid) {
+                runtime.logger.warn("bootstrap", "Old kernel survived shutdown; sending SIGTERM", mapOf("pid" to oldPid))
+                runCatching { Process.sendSignal(oldPid.toInt(), POSIX_SIGTERM) }
+                if (waitUntilKernelStopped(oldClient, maxAttempts = 10, intervalMs = 100L)) {
+                    return null
+                }
+            }
+            val stillPid = runCatching {
+                oldClient.health(quiet = true).takeIf { it.success && it.value?.ok == true }?.value?.pid
+            }.getOrNull()
+            if (stillPid == oldPid) {
+                runtime.logger.warn("bootstrap", "Old kernel survived SIGTERM; sending SIGKILL", mapOf("pid" to oldPid))
+                runCatching { Process.sendSignal(oldPid.toInt(), Process.SIGNAL_KILL) }
+                if (waitUntilKernelStopped(oldClient, maxAttempts = 10, intervalMs = 100L)) {
+                    return null
+                }
+            }
+        }
+        return "旧内核进程（PID $oldPid）未退出，端口 $port 仍被占用，已中止重启"
+    }
+
+    private fun waitUntilKernelStopped(client: KernelClient, maxAttempts: Int, intervalMs: Long): Boolean {
+        repeat(maxAttempts.coerceAtLeast(1)) { attempt ->
+            val alive = runCatching { client.health(quiet = true).let { it.success && it.value?.ok == true } }.getOrDefault(false)
+            if (!alive) return true
+            if (attempt < maxAttempts - 1) runCatching { Thread.sleep(intervalMs) }
+        }
+        return false
+    }
+
+    private fun createBootstrapper(
+        forceReinstallRuntime: Boolean = false,
+        previousKernelPid: Long? = null,
+    ): RuntimeBootstrapper {
         val services = runtime
         return RuntimeBootstrapper(
             partitions = services.partitions,
@@ -201,6 +274,11 @@ class MorphStageApplication : Application() {
             dnsServersProvider = ::resolveHostDnsServers,
             guestUidProvider = { Process.myUid() },
             forceReinstallRuntime = forceReinstallRuntime,
+            previousKernelPid = previousKernelPid,
         )
+    }
+
+    companion object {
+        private const val POSIX_SIGTERM = 15
     }
 }

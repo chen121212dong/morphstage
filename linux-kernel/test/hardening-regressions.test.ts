@@ -441,4 +441,47 @@ describe('Stage 0 Hardening Regressions (P0/P1)', () => {
     assert.equal(obj.openaiApiKey, '[REDACTED]');
     assert.equal(obj.claudeToken, '[REDACTED]');
   });
+
+  it('[PRoot-restart] POST /api/v1/shutdown requires Bearer auth and invokes graceful shutdown', async () => {
+    const ctx = await startTestKernel({ enableHotReload: false });
+    let shutdownCalled = 0;
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+    ctx.kernel.setShutdownHandler(() => {
+      shutdownCalled += 1;
+      resolveShutdown();
+    });
+    try {
+      // Stage session cookie MUST NOT authorize /api/v1/shutdown
+      const sessionRes = await fetch(`${ctx.info.baseUrl}/api/v1/stage/session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ctx.token}` },
+      });
+      const cookiePair = (sessionRes.headers.get('set-cookie') ?? '').split(';')[0];
+      const cookieShutdown = await fetch(`${ctx.info.baseUrl}/api/v1/shutdown`, {
+        method: 'POST',
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(cookieShutdown.status, 401);
+      assert.equal(shutdownCalled, 0);
+
+      // Valid Bearer token returns 200 with PID and triggers shutdown once
+      const res = await fetch(`${ctx.info.baseUrl}/api/v1/shutdown`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ctx.token}` },
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { ok: boolean; pid: number; shuttingDown: boolean };
+      assert.equal(body.ok, true);
+      assert.equal(body.pid, process.pid);
+      assert.equal(body.shuttingDown, true);
+
+      await shutdownPromise;
+      assert.equal(shutdownCalled, 1);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
 });

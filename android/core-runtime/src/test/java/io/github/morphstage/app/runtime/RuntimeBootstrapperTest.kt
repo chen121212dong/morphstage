@@ -54,9 +54,13 @@ class RuntimeBootstrapperTest {
             health: () -> Boolean = { true },
             target: File = pm.rootfsBase,
             onProgress: (BootProgress) -> Unit = {},
+            healthPollAttempts: Int = 3,
+            sleep: (Long) -> Unit = { },
             dnsServersProvider: () -> List<String> = { emptyList() },
             guestUidProvider: () -> Int = { -1 },
             forceReinstallRuntime: Boolean = false,
+            previousKernelPid: Long? = null,
+            healthPidProvider: (KernelClient) -> Long? = { null },
         ): RuntimeBootstrapper {
             if (!target.exists()) target.mkdirs()
             val launcher = ProotLauncher(pm, logger) { it.isFile }
@@ -75,11 +79,13 @@ class RuntimeBootstrapperTest {
                 connectKernel = { },
                 healthCheck = { health() },
                 onProgress = onProgress,
-                healthPollAttempts = 3,
-                sleep = { },
+                healthPollAttempts = healthPollAttempts,
+                sleep = sleep,
                 dnsServersProvider = dnsServersProvider,
                 guestUidProvider = guestUidProvider,
                 forceReinstallRuntime = forceReinstallRuntime,
+                previousKernelPid = previousKernelPid,
+                healthPidProvider = healthPidProvider,
             )
         }
     }
@@ -346,5 +352,73 @@ class RuntimeBootstrapperTest {
 
         val passwd = File(f.pm.rootfsBase, "etc/passwd").readText()
         assertTrue(passwd.contains("user:x:10234:10234:MorphStage:/home/user:/bin/bash"))
+    }
+
+    @Test fun rejectsStaleKernelPidAndReportsEaddrinuseExit() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }
+        val sawStalePoll = java.util.concurrent.CountDownLatch(1)
+        val exitRecorded = java.util.concurrent.CountDownLatch(1)
+        val crashingNewProcess = object : ProotLauncher.ManagedProcess {
+            override fun waitForExit(): Int {
+                sawStalePoll.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                return 1
+            }
+            override fun stderrStream(): InputStream =
+                ByteArrayInputStream("MorphStage kernel failed to start: listen EADDRINUSE: address already in use 127.0.0.1:18765\n".toByteArray())
+            override fun destroy(graceMs: Long): Boolean = true
+        }
+        val launcher = ProotLauncher(f.pm, f.logger) { it.isFile }
+        launcher.addStateListener { s ->
+            if (s == ProotState.FAILED) exitRecorded.countDown()
+        }
+        val result = RuntimeBootstrapper(
+            partitions = f.pm, logger = f.logger, metrics = f.metrics,
+            assetInstaller = RuntimeAssetInstaller(f.pm, f.logger, DirectoryRuntimeAssetSource(f.assets())),
+            rootfsFactory = { _, _ -> error("no download") },
+            launcher = launcher,
+            processFactory = { _, _, _ -> crashingNewProcess },
+            nativeLibraryDir = nativeDir(),
+            kernelClientProvider = { client() },
+            connectKernel = { },
+            healthCheck = { true },
+            healthPollAttempts = 3,
+            sleep = { exitRecorded.await(5, java.util.concurrent.TimeUnit.SECONDS) },
+            previousKernelPid = 1833L,
+            healthPidProvider = {
+                sawStalePoll.countDown()
+                1833L
+            },
+        ).run()
+        assertFalse("Must never report restart success when only stale PID 1833 responds", result.ready)
+        assertEquals(BootStage.WAIT_KERNEL, result.stage)
+        assertTrue(result.message.contains("EADDRINUSE"))
+        assertTrue(result.message.contains("exitCode=1"))
+    }
+
+    @Test fun acceptsNewKernelPidAfterRestart() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }
+        val result = f.bootstrapper(
+            f.assets(), nativeDir(), client = client(),
+            health = { true },
+            previousKernelPid = 1833L,
+            healthPidProvider = { 2468L },
+        ).run()
+        assertTrue(result.message, result.ready)
+    }
+
+    @Test fun failsWhenOnlyStaleKernelPidKeepsResponding() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }
+        val result = f.bootstrapper(
+            f.assets(), nativeDir(), client = client(),
+            health = { true },
+            previousKernelPid = 1833L,
+            healthPidProvider = { 1833L },
+        ).run()
+        assertFalse(result.ready)
+        assertEquals(BootStage.WAIT_KERNEL, result.stage)
+        assertTrue(result.message.contains("1833"))
     }
 }
