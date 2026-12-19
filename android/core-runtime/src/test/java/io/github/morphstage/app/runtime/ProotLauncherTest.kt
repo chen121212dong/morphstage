@@ -1,6 +1,7 @@
 package io.github.morphstage.app.runtime
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -66,6 +67,32 @@ class ProotLauncherTest {
         assertTrue(r2.started)
         assertEquals(1, launcher.restartCount())
         launcher.stop()
+    }
+
+
+    @Test fun startIsRejectedWhileStopIsStillInProgress() {
+        val (pm, _, launcher) = setup()
+        val cfg = config(pm)
+        val destroyEntered = CountDownLatch(1)
+        val releaseDestroy = CountDownLatch(1)
+        val process = object : ProotLauncher.ManagedProcess {
+            override fun waitForExit(): Int { releaseDestroy.await(5, TimeUnit.SECONDS); return 0 }
+            override fun stderrStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+            override fun destroy(graceMs: Long): Boolean {
+                destroyEntered.countDown()
+                releaseDestroy.await(5, TimeUnit.SECONDS)
+                return true
+            }
+        }
+        assertTrue(launcher.start(cfg) { _, _, _ -> process }.started)
+        val stopper = Thread { launcher.stop() }.apply { start() }
+        assertTrue(destroyEntered.await(2, TimeUnit.SECONDS))
+        assertEquals(ProotState.STOPPING, launcher.state())
+        val rejected = launcher.start(cfg) { _, _, _ -> FakeProcess(0, "") }
+        assertFalse(rejected.started)
+        releaseDestroy.countDown()
+        stopper.join(2000)
+        assertEquals(ProotState.STOPPED, launcher.state())
     }
 
     @Test fun capturesSigsegvFromStderrAndWritesDiagnostics() {
@@ -219,5 +246,45 @@ class ProotLauncherTest {
             }
         }
         assertTrue("ELF must contain at least one PT_LOAD segment", loadCount > 0)
+    }
+
+    @Test fun staleWaiterFromStoppedProcessDoesNotClobberRestartedProcessState() {
+        val (pm, _, launcher) = setup()
+        val cfg = config(pm)
+        val latch1 = CountDownLatch(1)
+        val latch2 = CountDownLatch(1)
+        assertTrue(launcher.start(cfg) { _, _, _ -> FakeProcess(137, "killed", latch1) }.started)
+        assertTrue(launcher.stop())
+
+        assertTrue(launcher.start(cfg) { _, _, _ -> FakeProcess(0, "", latch2) }.started)
+        assertEquals(ProotState.RUNNING, launcher.state())
+
+        // Release old process waiter AFTER process #2 is already RUNNING.
+        latch1.countDown()
+        Thread.sleep(150)
+
+        assertEquals("Stale waiter must not clobber active process state", ProotState.RUNNING, launcher.state())
+        assertNull("Stale waiter must not overwrite lastExit of restarted process", launcher.lastExit())
+
+        latch2.countDown()
+        launcher.stop()
+    }
+
+    @Test fun guestEnvIncludesUserToolPathsAndHonorsCallerOverrides() {
+        val (pm, _, launcher) = setup()
+        val cfg = config(pm).copy(
+            environment = mapOf(
+                "HOME" to "/custom/home",
+                "MORPHSTAGE_CUSTOM" to "enabled",
+            ),
+        )
+        var capturedEnv: Map<String, String>? = null
+        launcher.start(cfg) { _, env, _ -> capturedEnv = env; FakeProcess(0, "") }
+        assertTrue(capturedEnv!!["PATH"]!!.contains("/home/user/.local/bin"))
+        assertTrue(capturedEnv!!["PATH"]!!.contains("/home/user/.npm-global/bin"))
+        assertEquals("/home/user/.npm-global", capturedEnv!!["NPM_CONFIG_PREFIX"])
+        assertEquals("/custom/home", capturedEnv!!["HOME"])
+        assertEquals("enabled", capturedEnv!!["MORPHSTAGE_CUSTOM"])
+        launcher.stop()
     }
 }

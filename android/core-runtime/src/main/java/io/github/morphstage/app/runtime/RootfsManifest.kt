@@ -19,7 +19,19 @@ data class RootfsManifest(
 ) {
     companion object {
         private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
-        private val NODE24_REGEX = Regex("^24(\\.x|(\\.\\d+){1,2})$")
+        // Accepts "24.x", "22.18", "22.18.0", "22.18+"; the trailing "+" means
+        // "this version or newer" (Node.js engines often use the `22.18+` shorthand).
+        private val NODE_SEMVER_REGEX = Regex("^(\\d+)\\.(?:(x)|(\\d+)(?:\\.(\\d+))?)\\+?$")
+
+        /** Matches linux-kernel/package.json engines requirement: Node.js >= 22.18.0. */
+        fun isSupportedNodeVersion(raw: String): Boolean {
+            val match = NODE_SEMVER_REGEX.matchEntire(raw) ?: return false
+            val major = match.groupValues[1].toIntOrNull() ?: return false
+            if (major > 22) return true
+            if (major < 22) return false
+            val minor = match.groupValues[3].toIntOrNull() ?: return false
+            return minor >= 18
+        }
 
         fun parse(json: String): RootfsManifest {
             val obj = runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull()
@@ -45,8 +57,8 @@ data class RootfsManifest(
             if (libc != "glibc") {
                 throw RootfsManifestException("rootfs 清单 libc 不匹配：期望 glibc，实际 $libc")
             }
-            if (!NODE24_REGEX.matches(nodeVersion)) {
-                throw RootfsManifestException("rootfs 清单 Node 版本不支持：期望 24.x，实际 $nodeVersion")
+            if (!isSupportedNodeVersion(nodeVersion)) {
+                throw RootfsManifestException("rootfs 清单 Node 版本不支持：期望 >=22.18，实际 $nodeVersion")
             }
             if (!SHA256_REGEX.matches(sha256)) {
                 // An empty sha256 is the expected placeholder until the cloud rootfs release exists.

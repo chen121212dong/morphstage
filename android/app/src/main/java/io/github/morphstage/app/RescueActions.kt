@@ -16,6 +16,7 @@ import java.io.File
 class RescueActions(
     private val runtime: RuntimeServices,
     private val automation: DegradedAutomationController,
+    private val onForceRestart: (() -> String)? = null,
     private val kernelProvider: () -> KernelClient?,
 ) {
     /** Stage 1 placeholder: plugin crash-disable is not active in Stage 0. */
@@ -32,6 +33,11 @@ class RescueActions(
     }
 
     fun restartProot(config: ProotStartConfig? = null): String {
+        if (config == null && onForceRestart != null) {
+            return runCatching { onForceRestart() }.getOrElse { t ->
+                "PRoot 重启失败：${t.message ?: t.javaClass.simpleName}"
+            }
+        }
         val launcher = runtime.proot
         if (config != null) {
             val result = launcher.restart(config)

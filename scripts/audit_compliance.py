@@ -28,9 +28,17 @@ TELEMETRY_PATTERNS = [
 ]
 
 ANDROID_API_PATTERN = re.compile(r"\b(android\.|androidx\.|dalvik\.|com\.android\.)")
-EXTERNAL_URL_PATTERN = re.compile(r"https?://(?!127\.0\.0\.1|localhost)", re.I)
+EXTERNAL_URL_PATTERN = re.compile(
+    r"(?:https?|wss?)://(?!127\.0\.0\.1|localhost|\[::1\])|(?<=['\"(=])//[a-z0-9-]+(?:\.[a-z0-9-]+)+",
+    re.I,
+)
 FORBIDDEN_ALPINE_URL_PATTERN = re.compile(r"https?://[^\s\"']*(alpinelinux|alpine-minirootfs|musl)[^\s\"']*", re.I)
 FORBIDDEN_DSH_GO_PATTERN = re.compile(r"\b(github\.com/[^/\s]+/dsh-go|package\s+dshgo)\b", re.I)
+
+
+def strip_kotlin_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
 
 
 def iter_source_files(base_dir: Path, suffixes: tuple[str, ...]) -> List[Path]:
@@ -83,18 +91,31 @@ def audit_linux_kernel(errors: List[str]) -> None:
         if FORBIDDEN_ALPINE_URL_PATTERN.search(content):
             errors.append(f"[AC-R-02] Forbidden musl/Alpine rootfs URL found in {path}")
 
+    # Also scan linux-kernel/package.json (and lockfile if introduced in Stage 1+) for telemetry/AGPL deps
+    for manifest_name in ("package.json", "package-lock.json"):
+        manifest_path = REPO_ROOT / "linux-kernel" / manifest_name
+        if manifest_path.is_file():
+            content = manifest_path.read_text(encoding="utf-8", errors="replace")
+            for pat in TELEMETRY_PATTERNS:
+                if pat.search(content):
+                    errors.append(f"[AC-0-10] Telemetry dependency found in {manifest_path}: {pat.pattern}")
+            if FORBIDDEN_DSH_GO_PATTERN.search(content):
+                errors.append(f"[AC-R-02] Forbidden dsh-go AGPL reference found in {manifest_path}")
+
 
 def audit_builtin_stage(errors: List[str]) -> None:
-    stage_dir = REPO_ROOT / "plugins-builtin" / "default-stage"
-    files = iter_source_files(stage_dir, (".html", ".css", ".js", ".json"))
-    if not files:
+    builtin_root = REPO_ROOT / "plugins-builtin"
+    default_stage_dir = builtin_root / "default-stage"
+    if not iter_source_files(default_stage_dir, (".html", ".css", ".js", ".json")):
         errors.append("Missing /plugins-builtin/default-stage/ files")
         return
 
+    # Audit ALL built-in plugins (Stage 0 default-stage + Stage 1/2 games, chatroom, local Eruda)
+    files = iter_source_files(builtin_root, (".html", ".htm", ".css", ".js", ".mjs", ".ts", ".json"))
     for path in files:
         content = path.read_text(encoding="utf-8", errors="replace")
         if EXTERNAL_URL_PATTERN.search(content):
-            errors.append(f"[AC-0-10] External URL found in offline built-in stage asset: {path}")
+            errors.append(f"[AC-0-10] External URL found in offline built-in plugin asset: {path}")
         for pat in TELEMETRY_PATTERNS:
             if pat.search(content):
                 errors.append(f"[AC-0-10] Telemetry reference found in {path}")
@@ -106,8 +127,8 @@ def audit_android(errors: List[str], warnings: List[str]) -> None:
         warnings.append("/android/ directory not yet present (skipped Android-side static checks)")
         return
 
-    # Scan Kotlin/Java/Gradle sources for telemetry & forbidden URLs
-    src_files = iter_source_files(android_dir, (".kt", ".java", ".kts", ".xml"))
+    # Scan Kotlin/Java/Gradle/Version Catalog/XML sources for telemetry & forbidden URLs
+    src_files = iter_source_files(android_dir, (".kt", ".java", ".kts", ".toml", ".xml"))
     for path in src_files:
         # Skip unit tests when checking negative test fixtures
         if "/test/" in path.as_posix() or "/androidTest/" in path.as_posix():
@@ -124,24 +145,30 @@ def audit_android(errors: List[str], warnings: List[str]) -> None:
     # Module dependency direction check (AC-G-01)
     core_runtime_gradle = android_dir / "core-runtime" / "build.gradle.kts"
     if core_runtime_gradle.is_file():
-        text = core_runtime_gradle.read_text(encoding="utf-8", errors="replace")
+        text = strip_kotlin_comments(core_runtime_gradle.read_text(encoding="utf-8", errors="replace"))
         for forbidden in (":ui-browser", ":app", ":core-automation"):
             if f'"{forbidden}"' in text or f"'{forbidden}'" in text:
                 errors.append(f"[AC-G-01] :core-runtime must NOT depend on {forbidden}")
 
     core_auto_gradle = android_dir / "core-automation" / "build.gradle.kts"
     if core_auto_gradle.is_file():
-        text = core_auto_gradle.read_text(encoding="utf-8", errors="replace")
+        text = strip_kotlin_comments(core_auto_gradle.read_text(encoding="utf-8", errors="replace"))
         for forbidden in (":ui-browser", ":app"):
             if f'"{forbidden}"' in text or f"'{forbidden}'" in text:
                 errors.append(f"[AC-G-01] :core-automation must NOT depend on {forbidden}")
 
+    ui_browser_gradle = android_dir / "ui-browser" / "build.gradle.kts"
+    if ui_browser_gradle.is_file():
+        text = strip_kotlin_comments(ui_browser_gradle.read_text(encoding="utf-8", errors="replace"))
+        if '":app"' in text or "':app'" in text:
+            errors.append("[AC-G-01] :ui-browser must NOT depend on :app")
+
     app_gradle = android_dir / "app" / "build.gradle.kts"
     if app_gradle.is_file():
-        text = app_gradle.read_text(encoding="utf-8", errors="replace")
-        if "arm64-v8a" not in text:
-            errors.append("[AC-0-04] :app/build.gradle.kts must restrict ABI to arm64-v8a")
-        if "useLegacyPackaging" not in text:
+        text = strip_kotlin_comments(app_gradle.read_text(encoding="utf-8", errors="replace"))
+        if not re.search(r"abiFilters\b[^\n]*arm64-v8a", text):
+            errors.append("[AC-0-04] :app/build.gradle.kts must restrict abiFilters to arm64-v8a")
+        if not re.search(r"useLegacyPackaging\s*=\s*true\b", text):
             errors.append("[AC-0-04] :app/build.gradle.kts must set useLegacyPackaging = true")
 
 

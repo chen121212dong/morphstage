@@ -64,6 +64,31 @@ class WebViewIsolationPolicyTest {
         assertFalse(mainBoundary.registerBridge("ArbitraryUnapprovedBridge", Any()))
         assertEquals(setOf(MorphStageBridge.JS_NAME), mainBoundary.registeredBridgeNames())
 
+        // Runtime URL policy must compare exact kernel origin (scheme + host + port), not a prefix.
+        assertTrue(WebViewBridgePolicy.isAllowedMainStageUrl("http://127.0.0.1:18765/stage/", "http://127.0.0.1:18765"))
+        assertTrue(WebViewBridgePolicy.isAllowedMainStageUrl("http://127.0.0.1:18765/stage/app.js", "http://127.0.0.1:18765/stage/"))
+        assertTrue(WebViewBridgePolicy.isAllowedMainStageUrl("about:blank", "http://127.0.0.1:18765"))
+        assertFalse(WebViewBridgePolicy.isAllowedMainStageUrl("http://127.0.0.1:18766/stage/", "http://127.0.0.1:18765"))
+        assertFalse(WebViewBridgePolicy.isAllowedMainStageUrl("http://127.0.0.1:18765@evil.example/", "http://127.0.0.1:18765"))
+        assertFalse(WebViewBridgePolicy.isAllowedMainStageUrl("https://evil.example/", "http://127.0.0.1:18765"))
+        assertFalse(WebViewBridgePolicy.isAllowedMainStageUrl("http://localhost:18765/stage/", "http://127.0.0.1:18765"))
+        assertFalse(WebViewBridgePolicy.isAllowedMainStageUrl("http://127.0.0.1:18765/stage/", "https://127.0.0.1:18765"))
+        assertFalse(WebViewBridgePolicy.isAllowedMainStageUrl("file:///etc/passwd", "http://127.0.0.1:18765"))
+
+        // Isolated browser physical URL blocking: loopback / local schemes are forbidden.
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("http://127.0.0.1:18765/stage/"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("http://127.0.0.1:8080/other"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("http://localhost:18765/"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("http://[::1]:18765/"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("http://0.0.0.0:18765/"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("ws://127.0.0.1:18765/ws"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("file:///etc/passwd"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("content://provider/secret"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("javascript:alert(1)"))
+        assertTrue(WebViewBridgePolicy.isForbiddenIsolatedUrl("data:text/html,<script>alert(1)</script>"))
+        assertFalse(WebViewBridgePolicy.isForbiddenIsolatedUrl("https://example.com/page"))
+        assertFalse(WebViewBridgePolicy.isForbiddenIsolatedUrl("about:blank"))
+
         assertTrue(WebViewBridgePolicy.isAllowedMainStageOrigin("http://127.0.0.1:18765/stage/"))
         assertTrue(WebViewBridgePolicy.isAllowedMainStageOrigin("http://localhost:18765/stage/index.html"))
         assertTrue(WebViewBridgePolicy.isAllowedMainStageOrigin("about:blank"))
@@ -103,6 +128,12 @@ class WebViewIsolationPolicyTest {
 
         bridge.requestStageReload()
         assertTrue(reloadTriggered)
+
+        // JS-reported durations must be clamped so a page cannot poison the baseline.
+        bridge.reportStageReady(Long.MAX_VALUE)
+        assertEquals(MorphStageBridge.MAX_REPORTED_DURATION_MS, metrics.latest(StartupPhase.WEBVIEW_LOAD)?.durationMs)
+        bridge.reportHotReload(-50L)
+        assertEquals(0L, metrics.latest(StartupPhase.WEBVIEW_HOT_RELOAD)?.durationMs)
     }
 
     @Test

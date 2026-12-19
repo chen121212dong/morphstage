@@ -103,14 +103,14 @@ export class StoragePartitionManager {
         fs.rmSync(prevPath, { recursive: true, force: true });
       }
       if (fs.existsSync(this.paths.rootfsBase)) {
-        fs.renameSync(this.paths.rootfsBase, prevPath);
+        moveDirSync(this.paths.rootfsBase, prevPath);
         backupCreated = true;
       }
-      fs.renameSync(resolvedStaged, this.paths.rootfsBase);
+      moveDirSync(resolvedStaged, this.paths.rootfsBase);
     } catch (err) {
       // Roll back to previous rootfs-base if activation fails
       if (backupCreated && !fs.existsSync(this.paths.rootfsBase) && fs.existsSync(prevPath)) {
-        fs.renameSync(prevPath, this.paths.rootfsBase);
+        moveDirSync(prevPath, this.paths.rootfsBase);
       }
       throw err;
     }
@@ -137,11 +137,33 @@ export class StoragePartitionManager {
       return false;
     }
     const segments = rel.split(path.sep).map((s) => s.toLowerCase());
-    return segments.some((seg) => SENSITIVE_HOME_DIR_SEGMENTS.has(seg) || seg.includes('oauth') || seg.includes('credential'));
+    return segments.some(
+      (seg) =>
+        SENSITIVE_HOME_DIR_SEGMENTS.has(seg) ||
+        seg.includes('oauth') ||
+        seg.includes('credential') ||
+        seg.includes('token')
+    );
+  }
+}
+
+function moveDirSync(src: string, dest: string): void {
+  try {
+    fs.renameSync(src, dest);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EBUSY') {
+      throw err;
+    }
+    // Cross-device or Windows handle-contention fallback: copy then remove source
+    fs.cpSync(src, dest, { recursive: true, force: true, verbatimSymlinks: true });
+    fs.rmSync(src, { recursive: true, force: true });
   }
 }
 
 function isWithinOrEqual(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
+  const normChild = process.platform === 'win32' ? path.resolve(child).toLowerCase() : path.resolve(child);
+  const normParent = process.platform === 'win32' ? path.resolve(parent).toLowerCase() : path.resolve(parent);
+  const rel = path.relative(normParent, normChild);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }

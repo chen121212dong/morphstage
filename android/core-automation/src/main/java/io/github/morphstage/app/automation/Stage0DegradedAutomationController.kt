@@ -20,8 +20,11 @@ class Stage0DegradedAutomationController(
     override val isEnabled: Boolean get() = enabledFlag.get()
     override val isAvailable: Boolean get() = available
 
-    override fun capabilities(): AutomationCapabilities =
-        if (enabledFlag.get() && available) stage3ActivationHook?.invoke() ?: AutomationCapabilities() else AutomationCapabilities()
+    override fun capabilities(): AutomationCapabilities {
+        if (!enabledFlag.get() || !available) return AutomationCapabilities()
+        return runCatching { stage3ActivationHook?.invoke() ?: AutomationCapabilities() }
+            .getOrElse { AutomationCapabilities() }
+    }
 
     override fun status(): AutomationStatus = AutomationStatus(
         moduleName = moduleName,
@@ -46,6 +49,13 @@ class Stage0DegradedAutomationController(
 
     override fun markUnavailable(reason: String): AutomationStatus {
         available = false
+        enabledFlag.set(false)
+        this.reason = reason
+        return notifyListeners()
+    }
+
+    override fun markAvailable(reason: String): AutomationStatus {
+        available = true
         enabledFlag.set(false)
         this.reason = reason
         return notifyListeners()

@@ -112,6 +112,9 @@ echo "${PROOT_ZIP_SHA256}  ${WORK_DIR}/proot-v${PROOT_VERSION}.zip" | sha256sum 
 
 cp "${WORK_DIR}/talloc-${TALLOC_VERSION}.tar.gz" "${OUT_DIR}/sources/"
 cp "${WORK_DIR}/proot-v${PROOT_VERSION}.zip" "${OUT_DIR}/sources/"
+# Archive the build script (which embeds the talloc replace.h glue & exact build flags)
+# alongside upstream tarballs to fulfill GPL/LGPL corresponding-build-scripts obligations.
+cp "${REPO_ROOT}/scripts/build_proot_arm64.sh" "${OUT_DIR}/sources/"
 
 echo "[2/5] Cross-compiling static libtalloc.a (arm64-v8a, direct NDK compile without waf)..."
 tar -xzf "${WORK_DIR}/talloc-${TALLOC_VERSION}.tar.gz" -C "${WORK_DIR}"
@@ -222,6 +225,10 @@ if [[ "${PROOT_SIZE}" -lt 20000 ]]; then
   echo "ERROR: libproot.so unexpectedly small (${PROOT_SIZE} bytes); aborting." >&2
   exit 1
 fi
+if [[ "${LOADER_SIZE}" -lt 1024 ]] || grep -Fq "MorphStage loader shim fixture" "${OUT_DIR}/libproot-loader.so"; then
+  echo "ERROR: libproot-loader.so invalid or still a fixture stub (${LOADER_SIZE} bytes); aborting." >&2
+  exit 1
+fi
 
 "${READELF}" -d "${OUT_DIR}/libproot.so" | grep NEEDED || true
 
@@ -230,7 +237,8 @@ echo "[5/5] Generating PROOT_SHA256SUMS.txt..."
   cd "${OUT_DIR}"
   sha256sum libproot.so libproot-loader.so COPYING.GPL-2.0.txt \
     "sources/proot-v${PROOT_VERSION}.zip" \
-    "sources/talloc-${TALLOC_VERSION}.tar.gz" > PROOT_SHA256SUMS.txt
+    "sources/talloc-${TALLOC_VERSION}.tar.gz" \
+    "sources/build_proot_arm64.sh" > PROOT_SHA256SUMS.txt
 )
 cat "${OUT_DIR}/PROOT_SHA256SUMS.txt"
 

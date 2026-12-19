@@ -29,6 +29,10 @@ async function main(): Promise<void> {
 
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  // Windows Ctrl+Break graceful shutdown support (Stage 4 desktop portability)
+  if (process.platform === 'win32') {
+    process.once('SIGBREAK', () => void shutdown('SIGBREAK'));
+  }
 }
 
 void main().catch((err) => {

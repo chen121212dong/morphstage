@@ -6,7 +6,10 @@ import type { DiagnosticsLogger } from '../diagnostics/logger.ts';
 import type { TokenManager } from './auth.ts';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const MAX_FRAME_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB safety cap
+const MAX_FRAME_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB safety cap (per frame AND per fragmented message)
+const MAX_CONTROL_PAYLOAD_BYTES = 125; // RFC 6455 §5.5
+const MAX_SOCKET_BACKPRESSURE_BYTES = 4 * 1024 * 1024; // 4 MiB write buffer safety cap
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 
 const OPCODE_CONTINUATION = 0x0;
 const OPCODE_TEXT = 0x1;
@@ -28,12 +31,13 @@ class Rfc6455Client implements WsClientConnection {
   private buffer: Buffer = Buffer.alloc(0);
   private fragmentedOpcode: number | null = null;
   private fragmentedChunks: Buffer[] = [];
+  private fragmentedBytes = 0;
   private closed = false;
+  private alive = true;
 
   constructor(
     id: string,
     socket: net.Socket,
-    initialHead: Buffer,
     onTextMessage: (client: WsClientConnection, text: string) => void,
     onClose: (client: WsClientConnection) => void
   ) {
@@ -45,10 +49,29 @@ class Rfc6455Client implements WsClientConnection {
     this.socket.on('data', (chunk: Buffer) => this.handleData(chunk));
     this.socket.on('close', () => this.handleSocketClosed());
     this.socket.on('error', () => this.handleSocketClosed());
+  }
 
-    if (initialHead.length > 0) {
+  public isClosed(): boolean {
+    return this.closed || this.socket.destroyed;
+  }
+
+  public consumeInitialHead(initialHead: Buffer): void {
+    if (initialHead.length > 0 && !this.closed) {
       this.handleData(initialHead);
     }
+  }
+
+  public checkHeartbeat(): void {
+    if (this.closed || this.socket.destroyed) {
+      this.handleSocketClosed();
+      return;
+    }
+    if (!this.alive) {
+      this.terminate();
+      return;
+    }
+    this.alive = false;
+    this.writeFrame(OPCODE_PING, Buffer.alloc(0));
   }
 
   public sendEnvelope<TPayload>(envelope: KernelEventEnvelope<TPayload>): void {
@@ -64,15 +87,45 @@ class Rfc6455Client implements WsClientConnection {
       return;
     }
     this.closed = true;
+    this.fragmentedOpcode = null;
+    this.fragmentedChunks = [];
+    this.fragmentedBytes = 0;
+    this.buffer = Buffer.alloc(0);
     try {
-      const reasonBuf = Buffer.from(reason, 'utf8');
+      let reasonBuf = Buffer.from(reason, 'utf8');
+      if (reasonBuf.length > MAX_CONTROL_PAYLOAD_BYTES - 2) {
+        reasonBuf = reasonBuf.subarray(0, MAX_CONTROL_PAYLOAD_BYTES - 2);
+      }
       const payload = Buffer.alloc(2 + reasonBuf.length);
       payload.writeUInt16BE(code, 0);
       reasonBuf.copy(payload, 2);
       this.writeFrame(OPCODE_CLOSE, payload);
       this.socket.end();
+      const sock = this.socket;
+      setTimeout(() => {
+        if (!sock.destroyed) {
+          sock.destroy();
+        }
+      }, 250).unref();
     } catch {
       this.socket.destroy();
+    }
+    this.onClose(this);
+  }
+
+  private terminate(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.fragmentedOpcode = null;
+    this.fragmentedChunks = [];
+    this.fragmentedBytes = 0;
+    this.buffer = Buffer.alloc(0);
+    try {
+      this.socket.destroy();
+    } catch {
+      // ignore
     }
     this.onClose(this);
   }
@@ -82,6 +135,10 @@ class Rfc6455Client implements WsClientConnection {
       return;
     }
     this.closed = true;
+    this.fragmentedOpcode = null;
+    this.fragmentedChunks = [];
+    this.fragmentedBytes = 0;
+    this.buffer = Buffer.alloc(0);
     this.onClose(this);
   }
 
@@ -89,9 +146,10 @@ class Rfc6455Client implements WsClientConnection {
     if (this.closed) {
       return;
     }
+    this.alive = true;
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
 
-    while (this.buffer.length >= 2) {
+    while (!this.closed && this.buffer.length >= 2) {
       const firstByte = this.buffer[0];
       const secondByte = this.buffer[1];
       const fin = (firstByte & 0x80) !== 0;
@@ -107,6 +165,13 @@ class Rfc6455Client implements WsClientConnection {
       // RFC 6455 §5.1: client-to-server frames MUST be masked.
       if (!masked) {
         this.close(1002, 'Client frames must be masked');
+        return;
+      }
+
+      const isControl = (opcode & 0x08) !== 0;
+      // RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+      if (isControl && (!fin || payloadLen > MAX_CONTROL_PAYLOAD_BYTES)) {
+        this.close(1002, 'Invalid control frame');
         return;
       }
 
@@ -163,25 +228,41 @@ class Rfc6455Client implements WsClientConnection {
       return;
     }
     if (opcode === OPCODE_PONG) {
+      this.alive = true;
       return;
     }
 
     if (opcode === OPCODE_TEXT) {
+      if (this.fragmentedOpcode !== null) {
+        this.close(1002, 'Unexpected text frame during fragmentation');
+        return;
+      }
       if (fin) {
         this.onTextMessage(this, payload.toString('utf8'));
       } else {
         this.fragmentedOpcode = OPCODE_TEXT;
         this.fragmentedChunks = [payload];
+        this.fragmentedBytes = payload.length;
       }
       return;
     }
 
-    if (opcode === OPCODE_CONTINUATION && this.fragmentedOpcode === OPCODE_TEXT) {
+    if (opcode === OPCODE_CONTINUATION) {
+      if (this.fragmentedOpcode !== OPCODE_TEXT) {
+        this.close(1002, 'Unexpected continuation frame');
+        return;
+      }
+      this.fragmentedBytes += payload.length;
+      if (this.fragmentedBytes > MAX_FRAME_PAYLOAD_BYTES) {
+        this.close(1009, 'Fragmented message too large');
+        return;
+      }
       this.fragmentedChunks.push(payload);
       if (fin) {
         const combined = Buffer.concat(this.fragmentedChunks).toString('utf8');
         this.fragmentedOpcode = null;
         this.fragmentedChunks = [];
+        this.fragmentedBytes = 0;
         this.onTextMessage(this, combined);
       }
       return;
@@ -192,6 +273,11 @@ class Rfc6455Client implements WsClientConnection {
 
   private writeFrame(opcode: number, payload: Buffer): void {
     if (this.socket.destroyed) {
+      return;
+    }
+    // Backpressure safety cap: prevent slow/stuck clients from causing unbounded RAM growth.
+    if (opcode !== OPCODE_CLOSE && this.socket.writableLength > MAX_SOCKET_BACKPRESSURE_BYTES) {
+      this.terminate();
       return;
     }
     const len = payload.length;
@@ -212,25 +298,44 @@ class Rfc6455Client implements WsClientConnection {
       header.writeUInt32BE(0, 2);
       header.writeUInt32BE(len, 6);
     }
-    this.socket.write(Buffer.concat([header, payload]));
+    try {
+      this.socket.write(Buffer.concat([header, payload]));
+    } catch {
+      this.terminate();
+    }
   }
 }
 
 export class KernelWebSocketHub {
-  private readonly clients = new Set<WsClientConnection>();
+  private readonly clients = new Set<Rfc6455Client>();
   private readonly tokenManager: TokenManager;
   private readonly logger: DiagnosticsLogger;
   private readonly onClientReady?: (client: WsClientConnection) => void;
+  private readonly getAllowedOrigins?: () => ReadonlySet<string>;
+  private readonly heartbeatTimer: NodeJS.Timeout | null;
   private eventSeq = 0;
 
   constructor(
     tokenManager: TokenManager,
     logger: DiagnosticsLogger,
-    onClientReady?: (client: WsClientConnection) => void
+    onClientReady?: (client: WsClientConnection) => void,
+    getAllowedOrigins?: () => ReadonlySet<string>,
+    heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
   ) {
     this.tokenManager = tokenManager;
     this.logger = logger;
     this.onClientReady = onClientReady;
+    this.getAllowedOrigins = getAllowedOrigins;
+    if (heartbeatIntervalMs > 0) {
+      this.heartbeatTimer = setInterval(() => {
+        for (const client of Array.from(this.clients)) {
+          client.checkHeartbeat();
+        }
+      }, heartbeatIntervalMs);
+      this.heartbeatTimer.unref();
+    } else {
+      this.heartbeatTimer = null;
+    }
   }
 
   public get clientCount(): number {
@@ -245,6 +350,7 @@ export class KernelWebSocketHub {
     this.eventSeq += 1;
     return {
       id: `evt_${Date.now()}_${this.eventSeq}`,
+      seq: this.eventSeq,
       type,
       timestamp: Date.now(),
       ...(sessionId ? { sessionId } : {}),
@@ -254,8 +360,15 @@ export class KernelWebSocketHub {
 
   public broadcast<TPayload>(type: KernelEventType, payload: TPayload, sessionId?: string): void {
     const envelope = this.createEnvelope(type, payload, sessionId);
-    for (const client of this.clients) {
-      client.sendEnvelope(envelope);
+    for (const client of Array.from(this.clients)) {
+      try {
+        client.sendEnvelope(envelope);
+      } catch (err) {
+        this.logger.warn('ws', 'Failed to broadcast to WebSocket client', {
+          clientId: client.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
@@ -269,13 +382,28 @@ export class KernelWebSocketHub {
       return;
     }
 
-    // Strict auth verification BEFORE protocol upgrade (accepts Bearer header or HttpOnly stage session cookie)
-    const authorized = this.tokenManager.verifyStageRequest(req);
-    if (!authorized) {
+    // Strict auth verification BEFORE protocol upgrade:
+    // - Bearer token: trusted native host client (no Origin required).
+    // - Stage Session Cookie: browser/WebView client -> MUST also match exact kernel Origin (prevents CSWSH & cross-port loopback hijacking).
+    const hasBearer = this.tokenManager.verifyRequestBearer(req);
+    const hasCookie = !hasBearer && this.tokenManager.verifyStageCookie(req);
+    if (!hasBearer && !hasCookie) {
       this.logger.warn('ws', 'Rejected unauthorized WebSocket handshake', { path: urlPath });
       this.rejectUpgrade(socket, 401, 'Unauthorized', {
         error: 'UNAUTHORIZED',
         message: 'Missing or invalid auth token',
+      });
+      return;
+    }
+
+    if (hasCookie && !this.isAllowedOrigin(req.headers.origin)) {
+      this.logger.warn('ws', 'Rejected WebSocket handshake from disallowed Origin', {
+        path: urlPath,
+        origin: typeof req.headers.origin === 'string' ? req.headers.origin : '<missing>',
+      });
+      this.rejectUpgrade(socket, 403, 'Forbidden', {
+        error: 'FORBIDDEN_ORIGIN',
+        message: 'WebSocket origin is not allowed for stage session cookie auth',
       });
       return;
     }
@@ -311,14 +439,19 @@ export class KernelWebSocketHub {
     const client = new Rfc6455Client(
       clientId,
       socket,
-      head,
       (sender, text) => this.handleClientMessage(sender, text),
       (closedClient) => {
-        this.clients.delete(closedClient);
+        this.clients.delete(closedClient as Rfc6455Client);
         this.logger.debug('ws', 'WebSocket client disconnected', { clientId: closedClient.id });
       }
     );
 
+    if (client.isClosed()) {
+      return;
+    }
+
+    // Register client and emit kernel.ready BEFORE processing any buffered initialHead frames,
+    // preventing leaked closed clients and ensuring kernel.ready is always the first server event.
     this.clients.add(client);
     this.logger.info('ws', 'WebSocket client connected', {
       clientId,
@@ -326,13 +459,35 @@ export class KernelWebSocketHub {
     });
 
     this.onClientReady?.(client);
+    client.consumeInitialHead(head);
   }
 
   public closeAll(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+    }
     for (const client of Array.from(this.clients)) {
       client.close(1001, 'Server shutting down');
     }
     this.clients.clear();
+  }
+
+  private isAllowedOrigin(rawOrigin: string | string[] | undefined): boolean {
+    const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+    if (!origin || origin === 'null') {
+      return false;
+    }
+    let normalized: string;
+    try {
+      normalized = new URL(origin).origin.toLowerCase();
+    } catch {
+      return false;
+    }
+    const allowed = this.getAllowedOrigins?.();
+    if (!allowed || allowed.size === 0) {
+      return false;
+    }
+    return allowed.has(normalized);
   }
 
   private handleClientMessage(client: WsClientConnection, text: string): void {

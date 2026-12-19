@@ -54,6 +54,9 @@ class RuntimeBootstrapperTest {
             health: () -> Boolean = { true },
             target: File = pm.rootfsBase,
             onProgress: (BootProgress) -> Unit = {},
+            dnsServersProvider: () -> List<String> = { emptyList() },
+            guestUidProvider: () -> Int = { -1 },
+            forceReinstallRuntime: Boolean = false,
         ): RuntimeBootstrapper {
             if (!target.exists()) target.mkdirs()
             val launcher = ProotLauncher(pm, logger) { it.isFile }
@@ -74,6 +77,9 @@ class RuntimeBootstrapperTest {
                 onProgress = onProgress,
                 healthPollAttempts = 3,
                 sleep = { },
+                dnsServersProvider = dnsServersProvider,
+                guestUidProvider = guestUidProvider,
+                forceReinstallRuntime = forceReinstallRuntime,
             )
         }
     }
@@ -253,7 +259,10 @@ class RuntimeBootstrapperTest {
             )
         ) { _, _, _ -> process }
         assertTrue(File(f.pm.runtime, "rootfs-manifest.json").let { !it.exists() })
-        RuntimeAssetInstaller(f.pm, f.logger, DirectoryRuntimeAssetSource(assetsRoot)).install()
+        RuntimeAssetInstaller(f.pm, f.logger, DirectoryRuntimeAssetSource(assetsRoot)).apply {
+            install()
+            confirmInstalledRuntimeHealthy()
+        }
         val second = RuntimeBootstrapper(
             partitions = f.pm, logger = f.logger, metrics = f.metrics,
             assetInstaller = RuntimeAssetInstaller(f.pm, f.logger, DirectoryRuntimeAssetSource(File(tmp.root, "nonexistent"))),
@@ -269,5 +278,73 @@ class RuntimeBootstrapperTest {
         ).run()
         assertTrue(second.message, second.ready)
         launcher.stop()
+    }
+
+    @Test fun upgradesRootfsWhenInstalledMarkerShaDiffers() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("old-ld") }
+        File(f.pm.rootfsBase, RootfsManager.ROOTFS_MARKER_FILE).writeText(
+            """{"version":"stage0-rootfs-v1","sha256":"${"1".repeat(64)}","nodeVersion":"24.24.0"}""",
+        )
+        var downloadCalls = 0
+        val result = f.bootstrapper(
+            f.assets(), nativeDir(), client = client(),
+            rootfs = RootfsProvider {
+                downloadCalls++
+                File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").writeText("new-ld")
+                RootfsActivationResult(File("x"), "b".repeat(64), "m", RootfsSwapResult(f.pm.rootfsBase, null, true, true))
+            },
+        ).run()
+        assertTrue(result.message, result.ready)
+        assertEquals(1, downloadCalls)
+        val markerText = File(f.pm.rootfsBase, RootfsManager.ROOTFS_MARKER_FILE).readText()
+        assertTrue(markerText.contains("b".repeat(64)))
+    }
+
+    @Test fun recoversRootfsBaseFromPrevAfterInterruptedSwap() {
+        val f = setup()
+        File(f.pm.rootfsPrev, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("prev-ld") }
+        val result = f.bootstrapper(
+            f.assets(), nativeDir(), client = client(),
+            rootfs = RootfsProvider { error("should recover rootfs-base.prev instead of downloading") },
+        ).run()
+        assertTrue(result.message, result.ready)
+        assertTrue(File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").exists())
+    }
+
+
+    @Test fun refusesRootfsDirectorySymlinkInsteadOfWritingOutsideGuest() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }
+        val outside = tmp.newFolder("outside-guest-config")
+        File(outside, "hosts").writeText("outside")
+        java.nio.file.Files.createSymbolicLink(File(f.pm.rootfsBase, "etc").toPath(), outside.toPath())
+        val result = f.bootstrapper(f.assets(), nativeDir(), client = client()).run()
+        assertFalse(result.ready)
+        assertEquals(BootStage.CHECK_ROOTFS, result.stage)
+        assertEquals("outside", File(outside, "hosts").readText())
+    }
+
+    @Test fun writesGuestHostsDynamicResolvConfAndPasswdEntry() {
+        val f = setup()
+        File(f.pm.rootfsBase, "lib/ld-linux-aarch64.so.1").apply { parentFile!!.mkdirs(); writeText("ld") }
+        val result = f.bootstrapper(
+            f.assets(), nativeDir(), client = client(),
+            dnsServersProvider = { listOf("192.168.1.1", "fe80::1%wlan0", "invalid dns!") },
+            guestUidProvider = { 10234 },
+        ).run()
+        assertTrue(result.message, result.ready)
+
+        val hosts = File(f.pm.rootfsBase, "etc/hosts").readText()
+        assertTrue(hosts.contains("127.0.0.1 localhost"))
+
+        val resolvLines = File(f.pm.rootfsBase, "etc/resolv.conf").readLines()
+        assertEquals("nameserver 192.168.1.1", resolvLines.first())
+        assertTrue(resolvLines.contains("nameserver fe80::1"))
+        assertTrue(resolvLines.contains("nameserver 223.5.5.5"))
+        assertTrue(resolvLines.none { it.contains("invalid") })
+
+        val passwd = File(f.pm.rootfsBase, "etc/passwd").readText()
+        assertTrue(passwd.contains("user:x:10234:10234:MorphStage:/home/user:/bin/bash"))
     }
 }

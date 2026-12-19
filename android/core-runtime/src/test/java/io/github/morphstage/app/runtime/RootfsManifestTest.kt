@@ -46,6 +46,15 @@ class RootfsManifestTest {
 
     @Test fun rejectsWrongNodeVersion() {
         failsWith(validJson.replace("24.24.0", "22.11.0"), "Node 版本")
+        failsWith(validJson.replace("24.24.0", "20.19.0"), "Node 版本")
+        failsWith(validJson.replace("24.24.0", "22.x"), "Node 版本")
+    }
+
+    @Test fun acceptsNode2218AndNewerLtsVersions() {
+        for (version in listOf("22.18.0", "22.18", "22.18+", "24.24.0", "24.x", "26.0.0", "26.x")) {
+            val manifest = RootfsManifest.parse(validJson.replace("24.24.0", version))
+            assertEquals(version, manifest.nodeVersion)
+        }
     }
 
     @Test fun rejectsMalformedShaLength() {

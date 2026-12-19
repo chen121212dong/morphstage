@@ -12,15 +12,30 @@ const MIME_TYPES: Record<string, string> = {
   '.htm': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
+  '.cjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.wasm': 'application/wasm',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
   '.txt': 'text/plain; charset=utf-8',
 };
 
@@ -95,22 +110,36 @@ export class StageAssetResolver {
     if (!fs.existsSync(candidate)) {
       return null;
     }
-    const stat = fs.statSync(candidate);
-    if (stat.isDirectory()) {
-      const indexCandidate = path.join(candidate, 'index.html');
-      if (fs.existsSync(indexCandidate) && fs.statSync(indexCandidate).isFile()) {
-        return indexCandidate;
-      }
-      return null;
-    }
-    if (!stat.isFile()) {
+
+    let targetFile = candidate;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(candidate);
+    } catch {
       return null;
     }
 
-    // Guard against symlinks escaping baseDir
+    if (stat.isDirectory()) {
+      const indexCandidate = path.join(candidate, 'index.html');
+      if (!fs.existsSync(indexCandidate)) {
+        return null;
+      }
+      try {
+        if (!fs.statSync(indexCandidate).isFile()) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+      targetFile = indexCandidate;
+    } else if (!stat.isFile()) {
+      return null;
+    }
+
+    // Guard ALL resolved file paths (including directory index.html) against symlinks escaping baseDir
     try {
       const realBase = fs.realpathSync(baseDir);
-      const realFile = fs.realpathSync(candidate);
+      const realFile = fs.realpathSync(targetFile);
       const realRel = path.relative(realBase, realFile);
       if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
         return 'FORBIDDEN';

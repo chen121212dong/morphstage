@@ -255,4 +255,122 @@ class RootfsManagerTest {
             assertFalse(File(pm.rootfsBase, "PaxHeaders.0").exists())
         }
     }
+
+    private fun makeTarGz(entries: List<TarSpec>): ByteArray {
+        val tarBytes = ByteArrayOutputStream()
+        for (spec in entries) {
+            val header = ByteArray(512)
+            spec.name.toByteArray(Charsets.UTF_8).copyInto(header, 0, 0, minOf(spec.name.length, 100))
+            spec.modeOctal.padStart(7, '0').toByteArray().copyInto(header, 100)
+            "0000000".toByteArray().copyInto(header, 108)
+            "0000000".toByteArray().copyInto(header, 116)
+            spec.content.size.toString(8).padStart(11, '0').toByteArray().copyInto(header, 124)
+            "00000000000".toByteArray().copyInto(header, 136)
+            for (i in 148 until 156) header[i] = ' '.code.toByte()
+            header[156] = spec.typeFlag.code.toByte()
+            if (spec.linkName.isNotEmpty()) {
+                spec.linkName.toByteArray(Charsets.UTF_8).copyInto(header, 157, 0, minOf(spec.linkName.length, 100))
+            }
+            "ustar\u000000".toByteArray().copyInto(header, 257)
+            val checksum = header.sumOf { it.toInt() and 0xff }
+            checksum.toString(8).padStart(6, '0').toByteArray().copyInto(header, 148)
+            header[154] = 0
+            header[155] = ' '.code.toByte()
+            tarBytes.write(header)
+            tarBytes.write(spec.content)
+            val pad = (512 - (spec.content.size % 512)) % 512
+            if (pad > 0) tarBytes.write(ByteArray(pad))
+        }
+        tarBytes.write(ByteArray(1024))
+        val gz = ByteArrayOutputStream()
+        GZIPOutputStream(gz).use { it.write(tarBytes.toByteArray()) }
+        return gz.toByteArray()
+    }
+
+    private data class TarSpec(
+        val name: String,
+        val typeFlag: Char = '0',
+        val content: ByteArray = ByteArray(0),
+        val linkName: String = "",
+        val modeOctal: String = "0000755",
+    )
+
+    @Test fun writesRootfsVersionMarkerAfterActivation() {
+        val archive = makeZip(glibcEntries)
+        val expectedSha = sha256(archive)
+        TestHttpServer { TestHttpResponse(body = archive) }.use { server ->
+            val mgr = RootfsManager(
+                pm, logger, listOf(server.url("/rootfs")), expectedSha,
+                rootfsVersion = "stage1-rootfs-v2",
+                nodeVersion = "24.24.0",
+            )
+            mgr.downloadAndActivate()
+            val marker = File(pm.rootfsBase, RootfsManager.ROOTFS_MARKER_FILE)
+            assertTrue("Rootfs marker file must be written on activation", marker.exists())
+            val obj = com.google.gson.JsonParser.parseString(marker.readText()).asJsonObject
+            assertEquals("stage1-rootfs-v2", obj.get("version").asString)
+            assertEquals(expectedSha, obj.get("sha256").asString)
+            assertEquals("24.24.0", obj.get("nodeVersion").asString)
+        }
+    }
+
+    @Test fun rejectsTarEntryWritingThroughEscapingSymlinkParent() {
+        File(pm.rootfsBase, "old-marker").writeText("old-base")
+        val archive = makeTarGz(listOf(
+            TarSpec(name = "escape", typeFlag = '2', linkName = "../../outside-escape"),
+            TarSpec(name = "escape/pwned.txt", typeFlag = '0', content = "pwn".toByteArray()),
+            TarSpec(name = "lib/ld-linux-aarch64.so.1", typeFlag = '0', content = "glibc-loader".toByteArray()),
+        ))
+        TestHttpServer { TestHttpResponse(body = archive) }.use { server ->
+            val mgr = RootfsManager(pm, logger, listOf(server.url("/evil.tar.gz")), sha256(archive))
+            try {
+                mgr.downloadAndActivate()
+                fail("Expected escaping symlink write to be rejected")
+            } catch (e: MuslRootfsException) {
+                assertTrue(e.message!!.contains("symlink"))
+            }
+        }
+        assertFalse(File(pm.rootDir, "outside-escape/pwned.txt").exists())
+        assertEquals("old-base", File(pm.rootfsBase, "old-marker").readText())
+    }
+
+
+    @Test fun rejectsHardlinkWithMissingTargetInsteadOfSilentlySkippingIt() {
+        val archive = makeTarGz(listOf(
+            TarSpec(name = "usr/bin/missing", typeFlag = '1', linkName = "usr/bin/not-present"),
+            TarSpec(name = "lib/ld-linux-aarch64.so.1", typeFlag = '0', content = "glibc-loader".toByteArray()),
+        ))
+        File(pm.rootfsBase, "old-marker").writeText("old-base")
+        TestHttpServer { TestHttpResponse(body = archive) }.use { server ->
+            val mgr = RootfsManager(
+                pm, logger, listOf(server.url("/hardlink.tar.gz")), sha256(archive), maxAttemptsPerMirror = 1,
+            )
+            val error = runCatching { mgr.downloadAndActivate() }.exceptionOrNull()
+            assertTrue(error is RootfsDownloadException)
+            assertTrue(error?.message.orEmpty().contains("all mirrors failed"))
+        }
+        assertEquals("old-base", File(pm.rootfsBase, "old-marker").readText())
+        assertFalse(File(pm.rootfsBase, "usr/bin/missing").exists())
+    }
+
+    @Test fun extractsUsrmergeRelativeSymlinkAndHardlinkedBinary() {
+        val archive = makeTarGz(listOf(
+            TarSpec(name = "usr/bin/", typeFlag = '5'),
+            TarSpec(name = "bin", typeFlag = '2', linkName = "usr/bin"),
+            TarSpec(name = "usr/bin/git", typeFlag = '0', content = "git-bin".toByteArray(), modeOctal = "0000755"),
+            TarSpec(name = "usr/bin/git-receive-pack", typeFlag = '1', linkName = "usr/bin/git"),
+            TarSpec(name = "bin/sh", typeFlag = '0', content = "#!/bin/sh\n".toByteArray(), modeOctal = "0000755"),
+            TarSpec(name = "lib/ld-linux-aarch64.so.1", typeFlag = '0', content = "glibc-loader".toByteArray()),
+        ))
+        TestHttpServer { TestHttpResponse(body = archive) }.use { server ->
+            val mgr = RootfsManager(pm, logger, listOf(server.url("/usrmerge.tar.gz")), sha256(archive))
+            mgr.downloadAndActivate()
+            val hardlink = File(pm.rootfsBase, "usr/bin/git-receive-pack")
+            val sh = File(pm.rootfsBase, "usr/bin/sh")
+            assertTrue("Hardlinked binary must be extracted", hardlink.exists())
+            assertEquals("git-bin", hardlink.readText())
+            assertTrue("File written through legitimate usrmerge bin->usr/bin symlink must land inside rootfs", sh.exists())
+            assertTrue(sh.canExecute())
+        }
+    }
 }

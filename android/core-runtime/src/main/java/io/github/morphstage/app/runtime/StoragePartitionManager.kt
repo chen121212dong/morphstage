@@ -1,6 +1,10 @@
 package io.github.morphstage.app.runtime
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 
 /** Result of atomically swapping the system rootfs base while preserving user layers. */
 data class RootfsSwapResult(
@@ -44,8 +48,17 @@ class StoragePartitionManager(rootDir: File) {
             rootfsBase, downloads, workspace, plugins, shell, data, homeUser, diagnostics,
             runtime, runtimeRootfsMount,
         ).forEach {
-            if (!it.exists() && !it.mkdirs() && !it.isDirectory) {
+            val path = it.toPath()
+            if (Files.isSymbolicLink(path)) {
+                throw IllegalStateException("Partition directory must not be a symlink: ${it.absolutePath}")
+            }
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !it.mkdirs() &&
+                !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+            ) {
                 throw IllegalStateException("Unable to create partition directory: ${it.absolutePath}")
+            }
+            if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw IllegalStateException("Partition path is not a directory: ${it.absolutePath}")
             }
         }
     }
@@ -87,13 +100,15 @@ class StoragePartitionManager(rootDir: File) {
     @Synchronized
     fun replaceRootfsBase(stagedDir: File): RootfsSwapResult {
         val staged = stagedDir.absoluteFile
-        require(staged.exists() && staged.isDirectory) { "Staged rootfs does not exist: ${staged.absolutePath}" }
+        require(Files.isDirectory(staged.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            "Staged rootfs does not exist or is a symlink: ${staged.absolutePath}"
+        }
         require(!isWithinOrEqual(staged, rootfsBase)) { "Staged rootfs must not be inside rootfs-base" }
 
         var backupCreated = false
         try {
-            if (rootfsPrev.exists()) deleteRecursively(rootfsPrev)
-            if (rootfsBase.exists()) {
+            if (Files.exists(rootfsPrev.toPath(), LinkOption.NOFOLLOW_LINKS)) deleteRecursively(rootfsPrev)
+            if (Files.exists(rootfsBase.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 if (!rootfsBase.renameTo(rootfsPrev)) {
                     throw IllegalStateException("Unable to move current rootfs-base to rootfs-base.prev")
                 }
@@ -102,16 +117,23 @@ class StoragePartitionManager(rootDir: File) {
             if (!staged.renameTo(rootfsBase)) {
                 // Cross-filesystem fallback: copy into a sibling staging dir then rename.
                 val siblingStaging = File(rootDir, ".rootfs-activation-${System.nanoTime()}")
-                if (siblingStaging.exists()) deleteRecursively(siblingStaging)
-                staged.copyRecursively(siblingStaging, overwrite = true)
-                if (!siblingStaging.renameTo(rootfsBase)) {
-                    deleteRecursively(siblingStaging)
-                    throw IllegalStateException("Unable to activate staged rootfs")
+                if (Files.exists(siblingStaging.toPath(), LinkOption.NOFOLLOW_LINKS)) deleteRecursively(siblingStaging)
+                try {
+                    copyTreeNoFollow(staged.toPath(), siblingStaging.toPath())
+                    if (!siblingStaging.renameTo(rootfsBase)) {
+                        throw IllegalStateException("Unable to activate staged rootfs")
+                    }
+                } catch (copyError: Throwable) {
+                    runCatching { deleteRecursively(siblingStaging) }
+                    throw copyError
                 }
                 deleteRecursively(staged)
             }
         } catch (t: Throwable) {
-            if (backupCreated && !rootfsBase.exists() && rootfsPrev.exists()) {
+            if (backupCreated &&
+                !Files.exists(rootfsBase.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                Files.exists(rootfsPrev.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
                 rootfsPrev.renameTo(rootfsBase)
             }
             throw t
@@ -148,6 +170,23 @@ class StoragePartitionManager(rootDir: File) {
 
     fun isInsideRuntime(target: File): Boolean = isWithinOrEqual(target.absoluteFile, runtime.absoluteFile)
 
+    private fun copyTreeNoFollow(source: java.nio.file.Path, target: java.nio.file.Path) {
+        val attributes = Files.readAttributes(source, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        when {
+            attributes.isSymbolicLink -> {
+                Files.createSymbolicLink(target, Files.readSymbolicLink(source))
+            }
+            attributes.isDirectory -> {
+                Files.createDirectory(target)
+                Files.newDirectoryStream(source).use { children ->
+                    for (child in children) copyTreeNoFollow(child, target.resolve(child.fileName))
+                }
+            }
+            attributes.isRegularFile -> Files.copy(source, target, StandardCopyOption.COPY_ATTRIBUTES)
+            else -> throw IllegalStateException("Unsupported rootfs file type: $source")
+        }
+    }
+
     companion object {
         private val SENSITIVE_HOME_SEGMENTS = setOf(
             ".ssh", ".gnupg", ".aws", ".config", ".claude", ".codex", ".dsh", ".npm", ".netrc",
@@ -161,11 +200,18 @@ class StoragePartitionManager(rootDir: File) {
         }
 
         fun deleteRecursively(file: File) {
-            if (!file.exists()) return
-            if (file.isDirectory) {
-                file.listFiles()?.forEach { deleteRecursively(it) }
+            val path = file.toPath()
+            val attributes = runCatching {
+                Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            }.getOrNull() ?: return
+            if (attributes.isSymbolicLink || !attributes.isDirectory) {
+                Files.deleteIfExists(path)
+                return
             }
-            file.delete()
+            Files.newDirectoryStream(path).use { children ->
+                for (child in children) deleteRecursively(child.toFile())
+            }
+            Files.deleteIfExists(path)
         }
     }
 }

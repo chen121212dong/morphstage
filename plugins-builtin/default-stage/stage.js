@@ -19,6 +19,7 @@
 
   let ws = null;
   let reconnectTimer = null;
+  let reconnectAttempt = 0;
   let darkStatusIcons = false;
   const logLines = [];
 
@@ -106,6 +107,7 @@
     }
 
     ws.addEventListener('open', () => {
+      reconnectAttempt = 0;
       if (els.indicator) {
         els.indicator.classList.remove('disconnected');
         els.indicator.classList.add('connected');
@@ -137,7 +139,17 @@
           } catch {
             // ignore
           }
-          window.location.reload();
+          // When hosted inside Android MainStageWebView, the native shell owns stage.reload
+          // (it refreshes the HttpOnly session cookie first, then reloads the WebView) so we
+          // avoid a dual-reload race. Fall back to browser reload only when standalone.
+          if (!getBridge()) {
+            window.location.reload();
+          } else {
+            // Safety reset in case native reload is suppressed/retried later.
+            setTimeout(() => {
+              window.__morphstageReloading = false;
+            }, 3000);
+          }
           return;
         }
         if (envelope.type === 'git.updated') {
@@ -154,8 +166,23 @@
         els.indicator.classList.remove('connected');
         els.indicator.classList.add('disconnected');
       }
-      if (els.ws) els.ws.textContent = '已断开，自动重连中';
-      reconnectTimer = setTimeout(connectWebSocket, 1500);
+      reconnectAttempt += 1;
+      const delayMs = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectAttempt - 1, 4)));
+      if (els.ws) els.ws.textContent = `已断开，${(delayMs / 1000).toFixed(0)}s 后重连`;
+      // If repeated reconnects fail inside Android WebView (e.g. 12h cookie expired or kernel restarted),
+      // ask the native host bridge to refresh the HttpOnly stage session cookie and reload.
+      if (reconnectAttempt > 0 && reconnectAttempt % 4 === 0) {
+        const bridge = getBridge();
+        if (bridge && typeof bridge.requestStageReload === 'function') {
+          appendLog('WS 连续重连失败，请求原生壳刷新主舞台会话...');
+          try {
+            bridge.requestStageReload();
+          } catch {
+            // ignore bridge error
+          }
+        }
+      }
+      reconnectTimer = setTimeout(connectWebSocket, delayMs);
     });
   }
 

@@ -33,4 +33,5 @@ interface DegradedAutomationController : AutomationCapability {
     fun enable(): AutomationStatus
     fun disable(reason: String = "disabled by user"): AutomationStatus
     fun markUnavailable(reason: String): AutomationStatus
+    fun markAvailable(reason: String = "automation available"): AutomationStatus = disable(reason)
 }

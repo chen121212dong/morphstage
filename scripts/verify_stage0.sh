@@ -15,7 +15,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export ANDROID_HOME="${ANDROID_HOME:-/root/android-sdk}"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
 
-RUN_GRADLE="${CI:-false}"
+RUN_GRADLE="false"
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+  RUN_GRADLE="true"
+fi
 if [[ "${1:-}" == "--run-gradle" ]]; then
   RUN_GRADLE="true"
 elif [[ "${1:-}" == "--skip-gradle" ]]; then

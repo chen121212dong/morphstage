@@ -1,7 +1,9 @@
 package io.github.morphstage.app
 
 import android.app.Application
+import android.net.ConnectivityManager
 import android.os.Build
+import android.os.Process
 import io.github.morphstage.app.automation.DegradedAutomationController
 import io.github.morphstage.app.automation.Stage0DegradedAutomationController
 import io.github.morphstage.app.runtime.BootProgress
@@ -66,6 +68,64 @@ class MorphStageApplication : Application() {
         launchBootstrap()
     }
 
+    /**
+     * Forcefully stops PRoot and boots the kernel again, even when a previous boot
+     * succeeded. The native rescue panel uses this when the kernel crashes or hangs
+     * after startup. Runs on a background thread; [onComplete] is invoked on that
+     * background thread with (success, message).
+     */
+    fun forceRestartRuntime(onComplete: ((Boolean, String) -> Unit)? = null) {
+        if (!bootLock.compareAndSet(false, true)) {
+            runCatching { onComplete?.invoke(false, "启动或重启正在进行中，请稍候") }
+            return
+        }
+        if (Build.FINGERPRINT.startsWith("robolectric", ignoreCase = true)) {
+            bootLock.set(false)
+            publish(BootUiState(progress = null, error = null, ready = false))
+            runCatching { onComplete?.invoke(false, "测试环境不启动 PRoot") }
+            return
+        }
+        restartRequested = true
+        publish(BootUiState(progress = null, error = null, ready = false))
+        Thread({
+            var ok = false
+            var message = ""
+            try {
+                runtime.logger.info("bootstrap", "Force restarting PRoot from rescue panel")
+                runCatching { runtime.proot.stop(1500) }
+                // Drop the old client's reconnect loop, then create a fresh one so the
+                // restarted kernel gets a clean WebSocket handshake.
+                runCatching { kernelClient.close() }
+                kernelClient = runtime.createKernelClient()
+                restartRequested = false
+                val result = runCatching { createBootstrapper(forceReinstallRuntime = true).run() }.getOrElse { t ->
+                    BootResult(false, BootStage.START_PROOT, t.message ?: t.javaClass.simpleName)
+                }
+                if (result.ready) {
+                    runtime.logger.info("bootstrap", "Force restart complete")
+                    publish(BootUiState(progress = bootUiState.progress, error = null, ready = true))
+                    ok = true
+                    message = "PRoot 已重启"
+                } else {
+                    val error = runtime.logger.sanitizer.sanitize("${result.stage.name}: ${result.message}")
+                    runtime.logger.error("bootstrap", "Force restart failed", mapOf(
+                        "stage" to result.stage.name, "message" to result.message,
+                    ))
+                    publish(BootUiState(progress = bootUiState.progress, error = error, ready = false))
+                    message = error
+                }
+            } catch (t: Throwable) {
+                val error = runtime.logger.sanitizer.sanitize(t.message ?: t.javaClass.simpleName)
+                runtime.logger.error("bootstrap", "Force restart crashed", mapOf("error" to error))
+                publish(BootUiState(progress = bootUiState.progress, error = error, ready = false))
+                message = error
+            } finally {
+                bootLock.set(false)
+                runCatching { onComplete?.invoke(ok, message) }
+            }
+        }, "morphstage-force-restart").apply { isDaemon = true; start() }
+    }
+
     private fun publish(state: BootUiState) {
         bootUiState = state
         bootListeners.forEach { runCatching { it(state) } }
@@ -100,7 +160,16 @@ class MorphStageApplication : Application() {
         }, "morphstage-bootstrap").apply { isDaemon = true; start() }
     }
 
-    private fun createBootstrapper(): RuntimeBootstrapper {
+    private fun resolveHostDnsServers(): List<String> = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return@runCatching emptyList()
+        val network = cm.activeNetwork ?: return@runCatching emptyList()
+        cm.getLinkProperties(network)?.dnsServers
+            ?.mapNotNull { it.hostAddress?.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+    }.getOrDefault(emptyList())
+
+    private fun createBootstrapper(forceReinstallRuntime: Boolean = false): RuntimeBootstrapper {
         val services = runtime
         return RuntimeBootstrapper(
             partitions = services.partitions,
@@ -116,6 +185,8 @@ class MorphStageApplication : Application() {
                     mirrorUrls = manifest.mirrors,
                     expectedSha256 = manifest.sha256,
                     onProgress = onProgress,
+                    rootfsVersion = manifest.version,
+                    nodeVersion = manifest.nodeVersion,
                 )
             },
             launcher = services.proot,
@@ -127,6 +198,9 @@ class MorphStageApplication : Application() {
                 val redacted = BootProgress(progress.stage, safe, progress.downloadedBytes, progress.totalBytes)
                 publish(BootUiState(progress = redacted, error = bootUiState.error, ready = false))
             },
+            dnsServersProvider = ::resolveHostDnsServers,
+            guestUidProvider = { Process.myUid() },
+            forceReinstallRuntime = forceReinstallRuntime,
         )
     }
 }

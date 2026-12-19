@@ -37,6 +37,20 @@ export interface PluginHostContract {
   validateManifest(manifest: unknown): manifest is PluginManifest;
 }
 
+const PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+function isSafeRelativeEntry(entry: string): boolean {
+  const trimmed = entry.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('/') || trimmed.startsWith('\\')) {
+    return false;
+  }
+  if (/^[a-zA-Z]:/.test(trimmed)) {
+    return false;
+  }
+  const segments = trimmed.split(/[/\\]+/).filter(Boolean);
+  return segments.length > 0 && !segments.some((seg) => seg === '..');
+}
+
 export class Stage0PluginHostStub implements PluginHostContract {
   public readonly stage = 'stub-stage0' as const;
   private readonly mounted = new Map<CoreSlotId, SlotMountRecord>();
@@ -65,13 +79,18 @@ export class Stage0PluginHostStub implements PluginHostContract {
     const candidate = manifest as Record<string, unknown>;
     return (
       typeof candidate.id === 'string' &&
-      candidate.id.length > 0 &&
+      PLUGIN_ID_PATTERN.test(candidate.id) &&
       typeof candidate.name === 'string' &&
+      candidate.name.trim().length > 0 &&
       typeof candidate.version === 'string' &&
+      candidate.version.trim().length > 0 &&
       typeof candidate.entry === 'string' &&
+      isSafeRelativeEntry(candidate.entry) &&
       Array.isArray(candidate.slots) &&
+      candidate.slots.length > 0 &&
       candidate.slots.every((slot) => typeof slot === 'string' && (CORE_SLOTS as readonly string[]).includes(slot)) &&
-      Array.isArray(candidate.permissions)
+      Array.isArray(candidate.permissions) &&
+      candidate.permissions.every((perm) => typeof perm === 'string' && perm.trim().length > 0)
     );
   }
 }

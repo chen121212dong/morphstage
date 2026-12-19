@@ -1,5 +1,6 @@
 package io.github.morphstage.app
 
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -15,13 +16,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import io.github.morphstage.app.browser.EdgeToEdgeDisplayController
 import io.github.morphstage.app.browser.MainStageWebView
 import io.github.morphstage.app.runtime.BootProgress
@@ -33,7 +38,13 @@ class MainActivity : ComponentActivity() {
     private val kernelClient: KernelClient get() = app.kernelClient
     private var stageWebView: MainStageWebView? = null
     private var rescue: RescueActions? = null
-    private var localStageLoaded = false
+    @Volatile private var localStageLoaded = false
+    private val webViewCrashLock = Any()
+    private var webViewRenderCrash: String? = null
+    private var lastStageError: String? = null
+    private var webViewGeneration by mutableStateOf(0)
+    @Volatile private var darkStatusBarIcons = false
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,7 +52,23 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         configureOriginOsHighRefresh()
         recordDeviceBaseline()
-        val actions = RescueActions(app.runtime, app.automation) { app.kernelClient }
+        val actions = RescueActions(
+            runtime = app.runtime,
+            automation = app.automation,
+            kernelProvider = { app.kernelClient },
+            onForceRestart = {
+                app.forceRestartRuntime { ok, msg ->
+                    if (ok && !isFinishing && !isDestroyed) mainHandler.post {
+                        localStageLoaded = false
+                        stageWebView?.reloadStage("force-restart")
+                    }
+                    if (!ok) mainHandler.post {
+                        lastStageError = msg.ifBlank { "PRoot 重启失败" }
+                    }
+                }
+                "PRoot 已请求重启"
+            },
+        )
         rescue = actions
 
         setContent {
@@ -57,9 +84,32 @@ class MainActivity : ComponentActivity() {
         app.runtime.logger.info("app", "MainActivity created")
     }
 
+    private fun onRestartCompleted(ok: Boolean, reason: String) {
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            if (ok) {
+                localStageLoaded = false
+                lastStageError = null
+                synchronized(webViewCrashLock) { webViewRenderCrash = null }
+                app.runtime.logger.info("app", "Runtime restarted from $reason")
+                webViewGeneration++
+            } else {
+                // Setting lastStageError is not observable by Compose; surface the failure
+                // through bootUiState.error so RescuePanel definitely opens with the message.
+                lastStageError = "PRoot 重启失败"
+                app.runtime.logger.warn("app", "Runtime restart failed from $reason")
+            }
+        }
+    }
+
     @Composable
     private fun MorphStageHost(actions: RescueActions) {
         var bootState by remember { mutableStateOf(app.bootUiState) }
+        var stageError by remember { mutableStateOf<String?>(null) }
+        var forceExpanded by remember { mutableStateOf(false) }
+        var lastErrorState by remember { mutableStateOf<String?>(null) }
+        val currentRootView = LocalView.current
+
         DisposableEffect(Unit) {
             val listener: (io.github.morphstage.app.runtime.BootUiState) -> Unit = { state ->
                 runOnUiThread { bootState = state }
@@ -67,46 +117,126 @@ class MainActivity : ComponentActivity() {
             app.addBootListener(listener)
             onDispose { app.removeBootListener(listener) }
         }
+
+        LaunchedEffect(currentRootView) {
+            ViewCompat.setOnApplyWindowInsetsListener(currentRootView) { _, insets ->
+                applyInsetsToStage(insets)
+                insets
+            }
+            ViewCompat.requestApplyInsets(currentRootView)
+        }
+
+        val activeError: String? = stageError ?: lastErrorState
         Box(modifier = Modifier.fillMaxSize()) {
             // Main stage WebView is the bottom layer; the native rescue panel is always above it.
+            key(webViewGeneration) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { context ->
+                    synchronized(webViewCrashLock) { webViewRenderCrash = null }
                     MainStageWebView(
                         context = context,
                         kernelClientProvider = { kernelClient },
                         logger = app.runtime.logger,
                         metrics = app.runtime.metrics,
                         onStatusBarStyleChanged = { darkIcons ->
+                            darkStatusBarIcons = darkIcons
                             runOnUiThread {
                                 EdgeToEdgeDisplayController.applyStatusBarIconStyle(window, darkIcons)
+                            }
+                        },
+                        onRestartProotRequested = {
+                            app.forceRestartRuntime { ok, _ -> onRestartCompleted(ok, "bridge-restart") }
+                        },
+                        onRenderCrash = { reason ->
+                            synchronized(webViewCrashLock) { webViewRenderCrash = reason }
+                            runOnUiThread {
+                                stageError = "WebView 渲染进程异常：$reason"
+                                lastErrorState = stageError
+                                forceExpanded = true
+                            }
+                        },
+                        onLoadError = { reason ->
+                            runOnUiThread {
+                                stageError = reason
+                                lastErrorState = reason
+                                forceExpanded = true
                             }
                         },
                     ).also { webView ->
                         stageWebView = webView
                         localStageLoaded = false
+                        runCatching { ViewCompat.requestApplyInsets(window.decorView) }
                         webView.registerMainStageBridges()
-                        if (app.bootUiState.ready && webView.loadLocalStage()) {
-                            localStageLoaded = true
+                        val loading = app.bootUiState.ready && webView.loadLocalStage { ok, err ->
+                            localStageLoaded = ok
+                            if (!ok) {
+                                lastStageError = err
+                                runOnUiThread {
+                                    stageError = err ?: "主舞台加载失败"
+                                    lastErrorState = stageError
+                                    forceExpanded = true
+                                }
+                            } else {
+                                runOnUiThread {
+                                    stageError = null
+                                    lastErrorState = null
+                                    forceExpanded = false
+                                }
+                            }
+                        }
+                        if (loading) {
                             app.runtime.metrics.record(StartupPhase.WEBVIEW_LOAD, 0, "boot-ready")
                         }
                     }
                 },
+                onRelease = { webView ->
+                    val wasCurrent = stageWebView === webView
+                    if (wasCurrent) {
+                        stageWebView = null
+                        localStageLoaded = false
+                    }
+                    runCatching { webView.detachKernelEvents() }
+                    runCatching { webView.destroy() }
+                },
             )
+            }
             RescuePanel(
                 actions = actions,
                 modifier = Modifier.fillMaxSize(),
                 onReloadWebView = {
-                    stageWebView?.reloadStage("rescue-panel")
+                    val crashed = synchronized(webViewCrashLock) { webViewRenderCrash != null }
+                    stageError = null
+                    lastErrorState = null
+                    forceExpanded = false
+                    synchronized(webViewCrashLock) { webViewRenderCrash = null }
+                    lastStageError = null
+                    localStageLoaded = false
+                    if (crashed) {
+                        webViewGeneration++
+                    } else {
+                        stageWebView?.reloadStage("rescue-panel")
+                    }
                 },
                 onRestartProot = { actions.restartProot() },
                 onRollback = { actions.rollbackGit() },
                 onExport = { actions.exportDiagnostics() },
                 bootMessage = bootState.progress?.let { formatBootProgress(it) },
-                bootError = bootState.error,
+                bootError = bootState.error ?: activeError,
                 bootReady = bootState.ready,
+                forceExpanded = forceExpanded,
                 onRetryBoot = {
-                    app.retryBootstrap()
+                    if (bootState.ready) {
+                        app.forceRestartRuntime { ok, _ -> onRestartCompleted(ok, "retry-boot") }
+                    } else {
+                        app.retryBootstrap()
+                    }
+                },
+                onRestartProotAsync = { callback ->
+                    app.forceRestartRuntime { ok, msg ->
+                        onRestartCompleted(ok, "rescue-async-restart")
+                        callback(ok, msg)
+                    }
                 },
             )
             if (!bootState.ready && bootState.error == null) {
@@ -119,9 +249,24 @@ class MainActivity : ComponentActivity() {
             }
             LaunchedEffect(bootState.ready) {
                 if (bootState.ready && !localStageLoaded) {
-                    val loaded = stageWebView?.loadLocalStage() == true
+                    val loaded = stageWebView?.loadLocalStage { ok, err ->
+                        localStageLoaded = ok
+                        if (!ok) {
+                            lastStageError = err
+                            runOnUiThread {
+                                stageError = stageError ?: err ?: "主舞台加载失败"
+                                lastErrorState = stageError
+                                forceExpanded = true
+                            }
+                        } else {
+                            runOnUiThread {
+                                stageError = null
+                                lastErrorState = null
+                                forceExpanded = false
+                            }
+                        }
+                    } == true
                     if (loaded) {
-                        localStageLoaded = true
                         app.runtime.metrics.record(StartupPhase.WEBVIEW_LOAD, 0, "boot-ready")
                     }
                 }
@@ -129,10 +274,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyInsetsToStage(insets: WindowInsetsCompat) {
+        val webView = stageWebView ?: return
+        val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        runCatching { webView.applyStatusBarInsets(bars.top, bars.bottom) }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        app.runtime.logger.info("display", "Configuration changed", mapOf(
+            "orientation" to newConfig.orientation,
+            "uiMode" to newConfig.uiMode,
+        ))
+        runCatching {
+            EdgeToEdgeDisplayController.enableEdgeToEdge(window, darkStatusBarIcons = darkStatusBarIcons)
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+            EdgeToEdgeDisplayController.applyHighestRefreshRate(window)
+        }.onFailure { t ->
+            app.runtime.logger.warn("display", "Reconfigure failed", mapOf("error" to t.message))
+        }
+        stageWebView?.let { webView ->
+            val root = window.decorView
+            ViewCompat.requestApplyInsets(root)
+            val params = webView.rootWindowInsets
+            if (params != null) {
+                val bars = WindowInsetsCompat.toWindowInsetsCompat(params, root)
+                    .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+                runCatching { webView.applyStatusBarInsets(bars.top, bars.bottom) }
+            }
+        }
+    }
+
     override fun onDestroy() {
         localStageLoaded = false
-        stageWebView?.destroy()
+        val webView = stageWebView
         stageWebView = null
+        runCatching { webView?.detachKernelEvents() }
+        runCatching { webView?.destroy() }
         super.onDestroy()
     }
 
@@ -164,9 +343,18 @@ class MainActivity : ComponentActivity() {
             window.statusBarColor = Color.TRANSPARENT
             window.navigationBarColor = Color.TRANSPARENT
             val appliedRate = EdgeToEdgeDisplayController.applyHighestRefreshRate(window)
-            // OriginOS exposes high refresh rates via supported display modes; record the selected one.
+            val fallbackRate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.refreshRate
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay?.refreshRate
+            }
             app.runtime.logger.info("display", "Display baseline captured", mapOf(
-                "refreshRateHz" to (appliedRate ?: display?.refreshRate ?: 60f),
+                "refreshRateHz" to (appliedRate ?: fallbackRate ?: 60f),
+            ))
+        }.onFailure { t ->
+            app.runtime.logger.warn("display", "High refresh configuration failed", mapOf(
+                "error" to (t.message ?: t.javaClass.simpleName),
             ))
         }
     }

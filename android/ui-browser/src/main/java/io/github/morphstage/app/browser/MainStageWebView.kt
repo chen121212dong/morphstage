@@ -5,8 +5,10 @@ import android.content.Context
 import android.graphics.Color
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebResourceError
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -16,6 +18,7 @@ import io.github.morphstage.app.runtime.StartupMetricsTracker
 import io.github.morphstage.app.runtime.StartupPhase
 import java.io.ByteArrayInputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Full-screen local main stage WebView.
@@ -31,6 +34,9 @@ class MainStageWebView(
     private val logger: DiagnosticsLogger?,
     private val metrics: StartupMetricsTracker?,
     private val onStatusBarStyleChanged: ((Boolean) -> Unit)? = null,
+    private val onRestartProotRequested: (() -> Unit)? = null,
+    private val onRenderCrash: ((String) -> Unit)? = null,
+    private val onLoadError: ((String) -> Unit)? = null,
 ) : WebView(context) {
 
     private val bridge: MorphStageBridge
@@ -40,9 +46,12 @@ class MainStageWebView(
     private var hotReloadStartedAtMs: Long = 0L
     private var reloadCount: Int = 0
     private var attachedKernel: KernelClient? = null
+    private val sessionSeq = AtomicInteger(0)
+    @Volatile private var loadResultCallback: ((Boolean, String?) -> Unit)? = null
     private val sessionExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "morphstage-stage-session").apply { isDaemon = true }
     }
+    private val destroyed = java.util.concurrent.atomic.AtomicBoolean(false)
     private val kernelEventListener: (io.github.morphstage.app.runtime.KernelEvent) -> Unit = { event ->
         if (event.type == "stage.reload") {
             // Runs session refresh on background executor, then posts WebView reload onto UI thread.
@@ -74,7 +83,10 @@ class MainStageWebView(
             logger = logger,
             metrics = metrics,
             onStageReload = { reloadStage("bridge-request") },
-            onRestartProotRequested = { logger?.warn("bridge", "PRoot restart requested from stage bridge") },
+            onRestartProotRequested = {
+                logger?.warn("bridge", "PRoot restart requested from stage bridge")
+                onRestartProotRequested?.invoke()
+            },
             onStatusBarStyleChanged = onStatusBarStyleChanged,
         )
         addJavascriptInterface(bridge, MorphStageBridge.JS_NAME)
@@ -93,10 +105,24 @@ class MainStageWebView(
 
     private fun applyStageSessionCookie(kernel: KernelClient, session: io.github.morphstage.app.runtime.KernelCallResult<com.google.gson.JsonObject>) {
         val header = session.cookieHeader ?: return
-        val cookie = header.substringBefore(';').trim()
-        if (cookie.isNotEmpty()) {
-            CookieManager.getInstance().setCookie(kernel.stageUrl(), "$cookie; Path=/; HttpOnly; SameSite=Strict")
-            CookieManager.getInstance().flush()
+        val normalized = normalizeStageCookieHeader(header) ?: return
+        CookieManager.getInstance().setCookie(kernel.stageUrl(), normalized)
+        // CookieManager.flush() persists to disk; keep it off the UI thread.
+        enqueueSession {
+            runCatching { CookieManager.getInstance().flush() }
+                .onFailure { logger?.warn("stage", "Cookie flush failed", mapOf("error" to it.message)) }
+        }
+    }
+
+    /** Keeps the server-issued Max-Age while enforcing the stage cookie attributes. */
+    fun normalizeStageCookieHeader(header: String): String? {
+        val parts = header.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+        val pair = parts.firstOrNull()?.takeIf { it.contains('=') } ?: return null
+        val maxAge = parts.firstOrNull { it.startsWith("Max-Age=", ignoreCase = true) }
+        return buildString {
+            append(pair)
+            append("; Path=/; HttpOnly; SameSite=Strict")
+            if (maxAge != null) append("; ").append(maxAge)
         }
     }
 
@@ -112,26 +138,43 @@ class MainStageWebView(
      * main thread (avoiding NetworkOnMainThreadException on real Android), then posts loadUrl
      * to the UI thread.
      */
-    fun loadLocalStage(): Boolean {
+    fun loadLocalStage(onLoadResult: ((Boolean, String?) -> Unit)? = null): Boolean {
+        if (onLoadResult != null) loadResultCallback = onLoadResult
         val kernel = kernelClientProvider() ?: run {
             logger?.warn("stage", "Kernel client unavailable; stage not loaded")
+            loadResultCallback?.invoke(false, "kernel client unavailable")
             return false
         }
         attachKernelEvents()
-        sessionExecutor.execute {
+        val seq = sessionSeq.incrementAndGet()
+        enqueueSession {
             val session = kernel.createStageSession()
             if (!session.success) {
-                logger?.warn("stage", "Stage session bootstrap failed", mapOf("error" to (session.error ?: "unknown")))
-                return@execute
+                val error = session.error ?: "unknown"
+                logger?.warn("stage", "Stage session bootstrap failed", mapOf("error" to error))
+                post {
+                    if (seq == sessionSeq.get()) {
+                        loadResultCallback?.invoke(false, "stage session failed: $error")
+                    }
+                }
+                return@enqueueSession
             }
+            if (seq != sessionSeq.get()) return@enqueueSession
             post {
+                if (seq != sessionSeq.get()) return@post
                 applyStageSessionCookie(kernel, session)
                 loadStartedAtMs = System.currentTimeMillis()
                 lastLoadStartForMetrics = loadStartedAtMs
                 loadUrl(kernel.stageUrl())
+                loadResultCallback?.invoke(true, null)
             }
         }
         return true
+    }
+
+    private fun enqueueSession(task: () -> Unit) {
+        runCatching { sessionExecutor.execute(task) }
+            .onFailure { logger?.warn("stage", "Session executor rejected task", mapOf("error" to it.message)) }
     }
 
     /**
@@ -142,13 +185,23 @@ class MainStageWebView(
         val kernel = kernelClientProvider()
         if (kernel == null) {
             logger?.warn("stage", "Reload skipped: no kernel client", mapOf("reason" to reason))
+            loadResultCallback?.invoke(false, "kernel client unavailable")
             return
         }
-        sessionExecutor.execute {
+        attachKernelEvents()
+        val seq = sessionSeq.incrementAndGet()
+        enqueueSession {
             val session = kernel.createStageSession()
+            if (seq != sessionSeq.get()) return@enqueueSession
             post {
+                if (seq != sessionSeq.get()) return@post
                 if (session.success) {
                     applyStageSessionCookie(kernel, session)
+                } else {
+                    val error = session.error ?: "unknown"
+                    logger?.warn("stage", "Reload session refresh failed", mapOf("reason" to reason, "error" to error))
+                    loadResultCallback?.invoke(false, "stage session failed: $error")
+                    return@post
                 }
                 hotReloadPending = true
                 hotReloadStartedAtMs = System.currentTimeMillis()
@@ -160,6 +213,7 @@ class MainStageWebView(
                 } else {
                     reload()
                 }
+                loadResultCallback?.invoke(true, null)
             }
         }
     }
@@ -173,7 +227,9 @@ class MainStageWebView(
     }
 
     override fun destroy() {
+        if (!destroyed.compareAndSet(false, true)) return
         detachKernelEvents()
+        loadResultCallback = null
         sessionExecutor.shutdownNow()
         super.destroy()
     }
@@ -194,17 +250,52 @@ class MainStageWebView(
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val url = request?.url?.toString() ?: return true
             val kernel = kernelClientProvider()
-            return kernel == null || !url.startsWith(kernel.stageUrl())
+            return !WebViewBridgePolicy.isAllowedMainStageUrl(url, kernel?.stageUrl())
         }
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             val url = request?.url?.toString() ?: return null
-            // Never allow the main stage to fetch arbitrary remote URLs; Stage 0 is local-only.
-            if (!url.startsWith("http://127.0.0.1:") && !url.startsWith("https://127.0.0.1:")) {
-                logger?.warn("stage", "Blocked non-local stage request")
+            val kernel = kernelClientProvider()
+            // Only the current kernel origin (exact scheme + host + port) is reachable from
+            // the main stage. Other loopback ports and all remote origins are blocked.
+            if (!WebViewBridgePolicy.isAllowedMainStageUrl(url, kernel?.stageUrl())) {
+                logger?.warn("stage", "Blocked non-kernel stage request")
                 return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
             }
             return super.shouldInterceptRequest(view, request)
+        }
+
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+            super.onReceivedError(view, request, error)
+            val description = error?.description?.toString() ?: "unknown"
+            logger?.warn("stage", "Main stage load error", mapOf(
+                "url" to request?.url?.toString(),
+                "code" to error?.errorCode,
+                "description" to description,
+                "mainFrame" to request?.isForMainFrame,
+            ))
+            if (request?.isForMainFrame == true) {
+                runCatching { onLoadError?.invoke("load error: $description") }
+                loadResultCallback?.invoke(false, "load error: $description")
+            }
+        }
+
+        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+            super.onReceivedHttpError(view, request, errorResponse)
+            if (request?.isForMainFrame == true) {
+                val status = errorResponse?.statusCode ?: 0
+                logger?.warn("stage", "Main stage HTTP error", mapOf(
+                    "url" to request.url.toString(), "status" to status,
+                ))
+                loadResultCallback?.invoke(false, "HTTP $status")
+            }
+        }
+
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            val reason = "render process gone (crashed=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})"
+            logger?.error("stage", "Main stage render process gone", mapOf("reason" to reason))
+            runCatching { onRenderCrash?.invoke(reason) }
+            return true
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {

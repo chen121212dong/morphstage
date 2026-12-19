@@ -6,15 +6,17 @@
 const REDACTED = '[REDACTED]';
 
 const SENSITIVE_KEY_PATTERN =
-  /^(authorization|cookie|set-cookie|token|auth_?token|access_?token|refresh_?token|session_?id|api_?key|secret|password|passwd|pwd|otp|verification_?code|captcha|credential|private_?key)$/i;
+  /^(authorization|x-api-key|cookie|set-cookie|token|auth_?token|access_?token|refresh_?token|session_?id|api_?key|secret|password|passwd|pwd|otp|verification_?code|captcha|credential|private_?key)$|(?:^|_|-)(?:api_?key|auth_?token|access_?token|refresh_?token|secret|password|private_?key|token)$|(?:ApiKey|AuthToken|AccessToken|RefreshToken|PrivateKey|Secret|Token)$/i;
 
 const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
   [/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, `Bearer ${REDACTED}`],
   [/\bsk-[A-Za-z0-9_-]{12,}\b/g, REDACTED],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, REDACTED],
   [/\bAIza[0-9A-Za-z_-]{20,}\b/g, REDACTED],
+  [/\bAKIA[0-9A-Z]{16}\b/g, REDACTED],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, REDACTED],
   [/(morphstage_stage_session=)[^;\s]+/gi, `$1${REDACTED}`],
-  [/((?:password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|secret|otp|验证码|密码)\s*[:=]\s*["']?)[^\s"',;}{]+/gi, `$1${REDACTED}`],
+  [/((?:x-api-key|password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|secret|otp|验证码|密码)\s*[:=]\s*["']?)[^\s"',;}{]+/gi, `$1${REDACTED}`],
 ];
 
 export class LogSanitizer {
@@ -23,6 +25,12 @@ export class LogSanitizer {
   public registerSecret(secret: string | undefined): void {
     if (secret && secret.length >= 8) {
       this.runtimeSecrets.add(secret);
+    }
+  }
+
+  public unregisterSecret(secret: string | undefined): void {
+    if (secret) {
+      this.runtimeSecrets.delete(secret);
     }
   }
 

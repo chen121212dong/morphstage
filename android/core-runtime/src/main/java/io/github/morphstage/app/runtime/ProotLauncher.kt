@@ -99,6 +99,7 @@ class ProotLauncher(
     private val signalDiagnostics = SignalDiagnostics(logger)
     private var state: ProotState = ProotState.STOPPED
     private var current: ManagedProcess? = null
+    private var processGeneration: Long = 0L
     private var restartCount = 0
     private var lastExit: ProcessExit? = null
     private var listeners = CopyOnWriteArrayList<(ProotState) -> Unit>()
@@ -203,9 +204,10 @@ class ProotLauncher(
     )
 
     fun start(config: ProotStartConfig, processFactory: (List<String>, Map<String, String>, File?) -> ManagedProcess = ::defaultFactory): ProotLaunchResult {
+        val generation: Long
         synchronized(lock) {
-            if (state == ProotState.RUNNING || state == ProotState.STARTING) {
-                return ProotLaunchResult(false, state, "PRoot already running", emptyList())
+            if (state == ProotState.RUNNING || state == ProotState.STARTING || state == ProotState.STOPPING) {
+                return ProotLaunchResult(false, state, "PRoot lifecycle transition already in progress", emptyList())
             }
             if (!executableProbe(config.executable)) {
                 state = ProotState.FAILED
@@ -219,20 +221,30 @@ class ProotLauncher(
                 notifyState()
                 return ProotLaunchResult(false, state, "Rootfs base is missing", emptyList())
             }
+            generation = ++processGeneration
+            lastExit = null
             state = ProotState.STARTING
             notifyState()
         }
 
         val args = buildArguments(config)
         val env = buildMap {
-            putAll(config.environment)
+            // Defaults first so caller-provided config.environment overrides are respected instead of clobbered.
             put("PROOT_TMP_DIR", File(partitions.downloads, "tmp").apply { mkdirs() }.absolutePath)
             put("PROOT_NO_SECCOMP", "1")
             config.loader?.let { put("PROOT_LOADER", it.absolutePath) }
             put("PATH", LINUX_PATH)
             put("LANG", "C.UTF-8")
             put("HOME", "/home/user")
+            put("USER", "user")
+            put("LOGNAME", "user")
+            put("SHELL", "/bin/bash")
             put("TMPDIR", "/tmp")
+            put("NPM_CONFIG_PREFIX", "/home/user/.npm-global")
+            put("UV_TOOL_BIN_DIR", "/home/user/.local/bin")
+            put("XDG_CONFIG_HOME", "/home/user/.config")
+            put("XDG_DATA_HOME", "/home/user/.local/share")
+            put("XDG_CACHE_HOME", "/home/user/.cache")
             put("MORPHSTAGE_ROOTFS_DIR", "/runtime/rootfs-base")
             put("MORPHSTAGE_ROOT_DIR", "/runtime")
             put("MORPHSTAGE_BUILTIN_STAGE_DIR", "/runtime/plugins-builtin/default-stage")
@@ -242,11 +254,26 @@ class ProotLauncher(
             put("MORPHSTAGE_DATA_DIR", "/data")
             put("MORPHSTAGE_HOME_DIR", "/home/user")
             put("MORPHSTAGE_DIAGNOSTICS_DIR", "/diagnostics")
+            putAll(config.environment)
         }
         val tail = java.util.Collections.synchronizedList(mutableListOf<String>())
         try {
             val process = processFactory(args, env, config.workDir)
-            synchronized(lock) { current = process }
+            val abortedByStop = synchronized(lock) {
+                if (processGeneration != generation || state != ProotState.STARTING) {
+                    true
+                } else {
+                    current = process
+                    state = ProotState.RUNNING
+                    false
+                }
+            }
+            if (abortedByStop) {
+                runCatching { process.destroy(500) }
+                return ProotLaunchResult(false, state(), "PRoot start cancelled by concurrent stop", args)
+            }
+            notifyState()
+
             // Drain stderr synchronously before waiting: fake and real processes may close
             // quickly, and diagnostics must be complete before lastExit is published.
             val reader = Thread({
@@ -262,32 +289,38 @@ class ProotLauncher(
                     }
                 } catch (_: Throwable) { }
             }, "proot-stderr").apply { isDaemon = true; start() }
-            val waiter = Thread({
+            Thread({
                 val code = process.waitForExit()
                 reader.join(1500)
                 val tailSnapshot = synchronized(tail) { tail.toList() }
                 val (sigNum, sigName) = SignalDiagnostics.detectSignal(tailSnapshot, code)
                 val exit = ProcessExit(code, sigNum, sigName, tailSnapshot)
-                if (sigName != null) {
-                    signalDiagnostics.report(sigName, code, "running", tailSnapshot)
-                    logger.error("proot", "PRoot signal failure captured", mapOf("signal" to sigName, "exitCode" to code))
-                } else if (code != 0) {
-                    logger.error("proot", "PRoot exited with non-zero code", mapOf("exitCode" to code))
+                // A deliberate stop()/restart() invalidates this generation; the old waiter must
+                // not emit crash/signal diagnostics for a process the caller just killed.
+                val stillCurrent = synchronized(lock) {
+                    processGeneration == generation && current === process
                 }
-                synchronized(lock) {
-                    lastExit = exit
-                    current = null
-                    state = if (state == ProotState.STOPPING || code == 0) ProotState.STOPPED else ProotState.FAILED
+                if (stillCurrent) {
+                    if (sigName != null) {
+                        signalDiagnostics.report(sigName, code, "running", tailSnapshot)
+                        logger.error("proot", "PRoot signal failure captured", mapOf("signal" to sigName, "exitCode" to code))
+                    } else if (code != 0) {
+                        logger.error("proot", "PRoot exited with non-zero code", mapOf("exitCode" to code))
+                    }
                 }
-                notifyState()
+                val published = synchronized(lock) {
+                    if (processGeneration != generation || current !== process) {
+                        false
+                    } else {
+                        lastExit = exit
+                        current = null
+                        state = if (state == ProotState.STOPPING || code == 0) ProotState.STOPPED else ProotState.FAILED
+                        true
+                    }
+                }
+                if (published) notifyState()
             }, "proot-wait").apply { isDaemon = true; start() }
 
-            synchronized(lock) {
-                if (state == ProotState.STARTING) {
-                    state = ProotState.RUNNING
-                }
-                notifyState()
-            }
             logger.info("proot", "PRoot started", mapOf(
                 "executable" to config.executable.name,
                 "loader" to (config.loader?.name ?: "none"),
@@ -296,10 +329,12 @@ class ProotLauncher(
             return ProotLaunchResult(true, state(), "PRoot started", args)
         } catch (t: Throwable) {
             synchronized(lock) {
-                state = ProotState.FAILED
-                current = null
-                notifyState()
+                if (processGeneration == generation) {
+                    state = ProotState.FAILED
+                    current = null
+                }
             }
+            notifyState()
             logger.error("proot", "Failed to start PRoot", mapOf("error" to (t.message ?: t.javaClass.simpleName)))
             return ProotLaunchResult(false, state(), "Failed to start PRoot: ${t.message}", args)
         }
@@ -307,7 +342,9 @@ class ProotLauncher(
 
     fun stop(graceMs: Long = 1500): Boolean {
         val process: ManagedProcess?
+        val stopGeneration: Long
         synchronized(lock) {
+            stopGeneration = ++processGeneration
             process = current
             if (process == null) {
                 state = ProotState.STOPPED
@@ -317,12 +354,17 @@ class ProotLauncher(
             state = ProotState.STOPPING
             notifyState()
         }
-        val killed = process!!.destroy(graceMs)
-        synchronized(lock) {
-            if (current === process) current = null
-            state = ProotState.STOPPED
-            notifyState()
+        val killed = runCatching { process!!.destroy(graceMs) }.getOrElse {
+            logger.warn("proot", "PRoot stop failed", mapOf("error" to (it.message ?: it.javaClass.simpleName)))
+            false
         }
+        synchronized(lock) {
+            if (processGeneration == stopGeneration) {
+                if (current === process) current = null
+                state = ProotState.STOPPED
+            }
+        }
+        notifyState()
         logger.info("proot", "PRoot stopped", mapOf("graceful" to killed))
         return killed
     }
@@ -361,7 +403,7 @@ class ProotLauncher(
     }
 
     companion object {
-        const val LINUX_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        const val LINUX_PATH = "/home/user/.local/bin:/home/user/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
         /** Android Zygote variables that must not leak into the glibc guest environment. */
         private val ANDROID_HOST_ENV = listOf(

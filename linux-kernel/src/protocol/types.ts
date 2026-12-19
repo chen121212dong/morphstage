@@ -21,6 +21,7 @@ export type KernelEventType =
 
 export interface KernelEventEnvelope<TPayload = Record<string, unknown>> {
   id: string;
+  seq?: number;
   type: KernelEventType;
   timestamp: number;
   sessionId?: string;

@@ -79,6 +79,23 @@ class RescueActionsTest {
         assertTrue(msg.contains("STOPPED"))
     }
 
+    @Test fun restartProotInvokesForceRestartWhenConfigured() {
+        val services = runtime()
+        var invoked = false
+        val rescue = RescueActions(
+            runtime = services,
+            automation = Stage0DegradedAutomationController(),
+            kernelProvider = { null },
+            onForceRestart = {
+                invoked = true
+                "PRoot 已请求重启"
+            },
+        )
+        val msg = rescue.restartProot()
+        assertTrue(invoked)
+        assertTrue(msg.contains("已请求重启"))
+    }
+
     @Test fun prootExitSnapshotIsNullWithoutExit() {
         val services = runtime()
         val rescue = RescueActions(services, Stage0DegradedAutomationController()) { null }

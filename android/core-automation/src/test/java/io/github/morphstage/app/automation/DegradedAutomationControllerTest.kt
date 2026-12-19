@@ -55,5 +55,27 @@ class DegradedAutomationControllerTest {
 
         controller.markUnavailable("originos killed accessibility")
         assertFalse(controller.capabilities().anyEnabled)
+
+        // A hook failure must never crash the caller / rescue panel.
+        val broken = Stage0DegradedAutomationController(
+            stage3ActivationHook = { throw IllegalStateException("accessibility binder died") },
+        )
+        broken.enable()
+        assertFalse(broken.capabilities().anyEnabled)
+        assertTrue(broken.status().enabled)
+    }
+
+    @Test
+    fun markAvailableRestoresControllerAfterSystemRevocation() {
+        val controller = Stage0DegradedAutomationController()
+        controller.enable()
+        controller.markUnavailable("permission revoked")
+        assertFalse(controller.isAvailable)
+
+        val restored = controller.markAvailable("user re-granted accessibility")
+        assertTrue(restored.available)
+        assertFalse(restored.enabled)
+        controller.enable()
+        assertTrue(controller.isEnabled)
     }
 }

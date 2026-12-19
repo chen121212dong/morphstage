@@ -2,6 +2,8 @@ package io.github.morphstage.app.runtime
 
 import com.google.gson.Gson
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -32,7 +34,14 @@ class DiagnosticsLogger(
     private val gson = Gson()
 
     init {
-        if (!diagnosticsDir.exists()) diagnosticsDir.mkdirs()
+        val path = diagnosticsDir.toPath()
+        if (Files.isSymbolicLink(path)) throw IllegalArgumentException("Diagnostics directory must not be a symlink")
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !diagnosticsDir.mkdirs()) {
+            throw IllegalStateException("Unable to create diagnostics directory: ${diagnosticsDir.absolutePath}")
+        }
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw IllegalStateException("Diagnostics path is not a directory: ${diagnosticsDir.absolutePath}")
+        }
     }
 
     fun logFile(): File = File(diagnosticsDir, baseName)
@@ -70,8 +79,8 @@ class DiagnosticsLogger(
 
     fun readDiskLines(limit: Int = 500): List<String> {
         val file = logFile()
-        if (!file.exists()) return emptyList()
-        return runCatching { file.readLines().takeLast(limit) }.getOrDefault(emptyList())
+        if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        return runCatching { file.readLines(Charsets.UTF_8).takeLast(limit) }.getOrDefault(emptyList())
     }
 
     fun snapshotJson(limit: Int = 100): String {
@@ -92,7 +101,11 @@ class DiagnosticsLogger(
     private fun appendToDisk(entry: DiagnosticEntry) {
         runCatching {
             val file = logFile()
-            if (file.exists() && file.length() + 200 > maxFileBytes) rotate()
+            val path = file.toPath()
+            if (Files.isSymbolicLink(path)) Files.deleteIfExists(path)
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+            ) throw IllegalStateException("Diagnostics log path is not a regular file")
             val line = buildString {
                 append("{\"timestamp\":\"").append(escape(entry.timestamp))
                 append("\",\"level\":\"").append(entry.level.name.lowercase(Locale.ROOT))
@@ -100,7 +113,9 @@ class DiagnosticsLogger(
                 append("\",\"message\":\"").append(escape(entry.message)).append("\"")
                 append(",\"meta\":").append(gson.toJson(entry.meta)).append("}\n")
             }
-            file.appendText(line)
+            val lineBytes = line.toByteArray(Charsets.UTF_8).size
+            if (file.exists() && file.length() + lineBytes > maxFileBytes) rotate()
+            file.appendText(line, Charsets.UTF_8)
         }
     }
 
@@ -119,11 +134,27 @@ class DiagnosticsLogger(
         if (file.exists()) file.renameTo(first)
     }
 
-    private fun escape(s: String): String = s
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
+    /** RFC 8259 compliant JSON string escaping (including ANSI ESC \u001b and all control chars < 0x20). */
+    private fun escape(s: String): String {
+        val sb = StringBuilder(s.length + 16)
+        for (ch in s) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        return sb.toString()
+    }
 
     private fun isoNow(): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date())
 }

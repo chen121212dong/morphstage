@@ -26,6 +26,9 @@ class MorphStageBridge(
     interface EventSink { fun onBridgeEvent(name: String, payload: JSONObject) }
     private val sinks = CopyOnWriteArrayList<EventSink>()
 
+    private fun clampDuration(value: Long): Long =
+        value.coerceIn(0L, MAX_REPORTED_DURATION_MS)
+
     fun addEventSink(sink: EventSink) { sinks.add(sink) }
 
     @JavascriptInterface
@@ -53,30 +56,32 @@ class MorphStageBridge(
     @JavascriptInterface
     fun setStatusBarStyle(darkIcons: Boolean) {
         logger?.info("bridge", "Main stage requested status bar style", mapOf("darkIcons" to darkIcons))
-        onStatusBarStyleChanged?.invoke(darkIcons)
+        runCatching { onStatusBarStyleChanged?.invoke(darkIcons) }
+            .onFailure { logger?.warn("bridge", "Status bar style callback failed", mapOf("error" to it.message)) }
     }
 
     @JavascriptInterface
     fun reportStageReady(loadMs: Long) {
-        val clamped = loadMs.coerceAtLeast(0L)
+        val clamped = clampDuration(loadMs)
         metrics?.record(StartupPhase.WEBVIEW_LOAD, clamped, "stage-js-performance-now")
         val payload = JSONObject().apply { put("type", "stage.ready"); put("loadMs", clamped) }
-        sinks.forEach { sink -> runCatching { sink.onBridgeEvent("stage.ready", payload) }.getOrNull() }
+        sinks.forEach { sink -> runCatching { sink.onBridgeEvent("stage.ready", payload) } }
     }
 
     @JavascriptInterface
     fun reportHotReload(reloadMs: Long) {
-        val clamped = reloadMs.coerceAtLeast(0L)
+        val clamped = clampDuration(reloadMs)
         metrics?.record(StartupPhase.WEBVIEW_HOT_RELOAD, clamped, "stage-js-hot-reload")
         val payload = JSONObject().apply { put("type", "stage.hot_reload"); put("reloadMs", clamped) }
-        sinks.forEach { sink -> runCatching { sink.onBridgeEvent("stage.hot_reload", payload) }.getOrNull() }
+        sinks.forEach { sink -> runCatching { sink.onBridgeEvent("stage.hot_reload", payload) } }
     }
 
     @JavascriptInterface
     fun requestStageReload(): String {
         logger?.info("bridge", "Main stage requested reload")
         val started = metrics?.start() ?: System.currentTimeMillis()
-        onStageReload?.invoke()
+        runCatching { onStageReload?.invoke() }
+            .onFailure { logger?.warn("bridge", "Stage reload callback failed", mapOf("error" to it.message)) }
         return JsonObject().apply {
             addProperty("accepted", true)
             addProperty("startedAt", started)
@@ -86,7 +91,8 @@ class MorphStageBridge(
     @JavascriptInterface
     fun requestRestartProot(): String {
         logger?.warn("bridge", "Main stage requested PRoot restart")
-        onRestartProotRequested?.invoke()
+        runCatching { onRestartProotRequested?.invoke() }
+            .onFailure { logger?.warn("bridge", "Restart callback failed", mapOf("error" to it.message)) }
         return JsonObject().apply { addProperty("accepted", true) }.toString()
     }
 
@@ -119,5 +125,6 @@ class MorphStageBridge(
 
     companion object {
         const val JS_NAME = "MorphStageBridge"
+        const val MAX_REPORTED_DURATION_MS = 300_000L
     }
 }

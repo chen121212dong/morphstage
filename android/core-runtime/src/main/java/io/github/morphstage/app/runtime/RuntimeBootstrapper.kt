@@ -1,6 +1,9 @@
 package io.github.morphstage.app.runtime
 
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /** Boot steps exposed to UI so a failure can be pointed at the exact stage. */
 enum class BootStage(val label: String) {
@@ -59,10 +62,23 @@ class RuntimeBootstrapper(
     private val healthPollAttempts: Int = 120,
     private val healthPollIntervalMs: Long = 250L,
     private val sleep: (Long) -> Unit = { Thread.sleep(it) },
+    private val dnsServersProvider: () -> List<String> = { emptyList() },
+    private val guestUidProvider: () -> Int = { -1 },
+    private val forceReinstallRuntime: Boolean = false,
 ) {
     fun run(): BootResult {
         var stage = BootStage.INSTALL_ASSETS
+        var unconfirmedAssetsInstalled = false
         fun fail(at: BootStage, message: String, cause: Throwable? = null): BootResult {
+            if (unconfirmedAssetsInstalled) {
+                if (launcher.state() != ProotState.STOPPED) runCatching { launcher.stop(500) }
+                runCatching { assetInstaller.rollbackUnconfirmedInstall() }.onFailure { rollbackError ->
+                    logger.error("bootstrap", "Unable to restore previous runtime assets", mapOf(
+                        "error" to (rollbackError.message ?: rollbackError.javaClass.simpleName),
+                    ))
+                }
+                unconfirmedAssetsInstalled = false
+            }
             logger.error("bootstrap", "Startup failed at $at", mapOf(
                 "stage" to at.name, "message" to message, "cause" to cause?.javaClass?.simpleName,
             ))
@@ -70,15 +86,21 @@ class RuntimeBootstrapper(
             return BootResult(false, at, message)
         }
         try {
+            // A forced reinstall must not swap /runtime files underneath a live PRoot: stop it
+            // first so the freshly installed kernel/stage is what actually starts.
+            if (forceReinstallRuntime && launcher.state() != ProotState.STOPPED) {
+                logger.info("bootstrap", "Force reinstall requested; stopping current PRoot before asset swap")
+                launcher.stop(1500)
+            }
             val alreadyRunning = launcher.state() == ProotState.RUNNING
-            val installed = if (alreadyRunning) {
+            val installed = if (alreadyRunning && !forceReinstallRuntime) {
                 stage = BootStage.INSTALL_ASSETS
                 onProgress(BootProgress(stage, "PRoot 已在运行，复用已安装资产"))
                 assetInstaller.installedSnapshot()
                     ?: return fail(stage, "PRoot 运行中但运行资产快照缺失；请重启应用")
             } else {
                 onProgress(BootProgress(stage, "解包内核与出厂主舞台资产"))
-                assetInstaller.install()
+                assetInstaller.install().also { unconfirmedAssetsInstalled = true }
             }
 
             stage = BootStage.CHECK_ROOTFS
@@ -89,9 +111,20 @@ class RuntimeBootstrapper(
                 return fail(stage, e.message ?: "rootfs 清单未就绪（未发布镜像/待配置）", e)
             }
 
-            if (!alreadyRunning && !isRootfsUsable(partitions.rootfsBase)) {
+            // Crash-recovery: if power loss or process death interrupted an earlier rootfs swap,
+            // restore intact rootfs-base.prev before attempting any network download.
+            if (!alreadyRunning && !isRootfsUsable(partitions.rootfsBase) && isRootfsUsable(partitions.rootfsPrev)) {
+                logger.warn("bootstrap", "Recovering rootfs-base from rootfs-base.prev after interrupted swap")
+                StoragePartitionManager.deleteRecursively(partitions.rootfsBase)
+                if (!partitions.rootfsPrev.renameTo(partitions.rootfsBase)) {
+                    throw IOException("无法恢复 rootfs-base.prev，保留备份并停止启动")
+                }
+            }
+
+            if (!alreadyRunning && needsRootfsDownloadOrUpgrade(partitions.rootfsBase, manifest)) {
                 stage = BootStage.DOWNLOAD_ROOTFS
-                onProgress(BootProgress(stage, "首次启动：下载并校验 rootfs"))
+                val upgrading = isRootfsUsable(partitions.rootfsBase)
+                onProgress(BootProgress(stage, if (upgrading) "升级系统底座：下载并校验新版 rootfs" else "首次启动：下载并校验 rootfs"))
                 val manager = rootfsFactory(manifest) { downloaded, total ->
                     onProgress(BootProgress(stage, "下载 rootfs", downloaded, total))
                 }
@@ -99,6 +132,7 @@ class RuntimeBootstrapper(
                 if (!isRootfsUsable(partitions.rootfsBase)) {
                     return fail(stage, "rootfs 解包后缺少 glibc arm64 动态加载器")
                 }
+                writeRootfsMarker(partitions.rootfsBase, manifest)
             }
             if (!alreadyRunning) ensureRootfsLayout(partitions.rootfsBase)
 
@@ -155,6 +189,10 @@ class RuntimeBootstrapper(
             stage = BootStage.CONNECT_KERNEL
             onProgress(BootProgress(stage, "建立内核 WebSocket"))
             connectKernel(client)
+            if (unconfirmedAssetsInstalled) {
+                assetInstaller.confirmInstalledRuntimeHealthy()
+                unconfirmedAssetsInstalled = false
+            }
 
             stage = BootStage.READY
             onProgress(BootProgress(stage, "内核已就绪，加载主舞台"))
@@ -166,7 +204,7 @@ class RuntimeBootstrapper(
 
     /** The cloud-built rootfs ships Debian's loader as a symlink to the real multiarch file. */
     private fun isRootfsUsable(root: File): Boolean {
-        if (!root.exists() || !root.isDirectory) return false
+        if (!Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
         return runCatching {
             val paths = java.nio.file.Files.walk(root.toPath())
             try {
@@ -181,17 +219,111 @@ class RuntimeBootstrapper(
         }.getOrDefault(false)
     }
 
-    /** Ensures bind targets and writable standard dirs exist even in a minimal cloud rootfs. */
+    /**
+     * Checks whether rootfs is missing or stale compared to the packaged APK manifest.
+     * - If `.morphstage-rootfs.json` exists, upgrades whenever its `sha256` differs from `manifest.sha256`.
+     * - If no marker exists (legacy Stage 0 rootfs or test fixture), upgrades when `manifest.version`
+     *   advances beyond `stage0-rootfs-v1`, otherwise stamps the marker on first boot.
+     */
+    private fun needsRootfsDownloadOrUpgrade(root: File, manifest: RootfsManifest): Boolean {
+        if (!isRootfsUsable(root)) return true
+        val marker = File(root, RootfsManager.ROOTFS_MARKER_FILE)
+        if (!Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            if (manifest.version != LEGACY_STAGE0_ROOTFS_VERSION) {
+                logger.info("bootstrap", "Legacy rootfs lacks version marker; triggering upgrade", mapOf(
+                    "targetVersion" to manifest.version,
+                ))
+                return true
+            }
+            writeRootfsMarker(root, manifest)
+            return false
+        }
+        val installedSha = runCatching {
+            com.google.gson.JsonParser.parseString(
+                RootfsConfigFiles.read(root, RootfsManager.ROOTFS_MARKER_FILE) ?: return@runCatching null,
+            ).asJsonObject
+                .get("sha256")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.lowercase()
+        }.getOrNull()
+        val expectedSha = manifest.sha256.trim().lowercase()
+        if (installedSha != expectedSha) {
+            logger.info("bootstrap", "Rootfs SHA-256 changed; scheduling atomic upgrade", mapOf(
+                "targetVersion" to manifest.version,
+            ))
+            return true
+        }
+        return false
+    }
+
+    private fun writeRootfsMarker(root: File, manifest: RootfsManifest) {
+        val obj = com.google.gson.JsonObject().apply {
+            addProperty("version", manifest.version)
+            addProperty("sha256", manifest.sha256.lowercase())
+            addProperty("nodeVersion", manifest.nodeVersion)
+            addProperty("activatedAtMs", System.currentTimeMillis())
+        }
+        RootfsConfigFiles.write(root, RootfsManager.ROOTFS_MARKER_FILE, obj.toString())
+    }
+
+    /** Ensures bind targets, writable dirs, hosts, dynamic DNS resolv.conf, and guest passwd entry exist. */
     private fun ensureRootfsLayout(root: File) {
         listOf(
-            "dev", "proc", "sys", "tmp", "workspace", "workspace/plugins", "workspace/shell",
+            "dev", "proc", "sys", "tmp", "etc", "workspace", "workspace/plugins", "workspace/shell",
             "data", "home/user", "diagnostics", "runtime",
         ).forEach { relative ->
-            val dir = File(root, relative)
-            if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
-                throw java.io.IOException("无法创建 guest 目录：/$relative")
-            }
+            RootfsConfigFiles.ensureDirectory(root, relative)
         }
+        ensureGuestNetworkConfig(root)
+        ensureGuestPasswdEntry(root)
+    }
+
+    private fun ensureGuestNetworkConfig(root: File) {
+        val existingHosts = RootfsConfigFiles.read(root, "etc/hosts").orEmpty()
+        val hasLocalhost = existingHosts.lineSequence().any { line ->
+            val fields = line.substringBefore('#').trim().split(Regex("\\s+"))
+            fields.firstOrNull() == "127.0.0.1" && "localhost" in fields.drop(1)
+        }
+        if (!hasLocalhost) {
+            val prefix = existingHosts.trimEnd().let { if (it.isEmpty()) "" else "$it\n" }
+            RootfsConfigFiles.write(root, "etc/hosts", "${prefix}127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n")
+        }
+
+        val dynamicDns = runCatching { dnsServersProvider() }.getOrDefault(emptyList())
+            .map { it.trim().substringBefore('%') }
+            .filter(::isDnsAddress)
+        val orderedDns = linkedSetOf<String>().apply {
+            addAll(dynamicDns)
+            addAll(FALLBACK_DNS_SERVERS)
+        }
+        RootfsConfigFiles.write(root, "etc/resolv.conf", orderedDns.joinToString("\n", postfix = "\n") { "nameserver $it" })
+    }
+
+    private fun isDnsAddress(address: String): Boolean {
+        if (address.contains(':')) {
+            // Restrict to numeric IPv6 syntax before parsing; no hostname/DNS lookup is performed.
+            if (!VALID_DNS_IP_REGEX.matches(address)) return false
+            return runCatching { java.net.InetAddress.getByName(address) is java.net.Inet6Address }.getOrDefault(false)
+        }
+        val octets = address.split('.')
+        return octets.size == 4 && octets.all { octet ->
+            octet.isNotEmpty() && octet.all { it in '0'..'9' } && (octet.toIntOrNull() ?: -1) in 0..255
+        }
+    }
+
+    private fun ensureGuestPasswdEntry(root: File) {
+        val uid = runCatching { guestUidProvider() }.getOrDefault(-1)
+        val current = RootfsConfigFiles.read(root, "etc/passwd")
+            ?: "root:x:0:0:root:/root:/bin/bash\n"
+        val lines = current.lineSequence().filter { it.isNotEmpty() }.toList()
+        val exists = lines.any { line ->
+            val fields = line.split(':')
+            fields.size >= 7 && if (uid >= 0) fields[2].toIntOrNull() == uid else fields[0] == "user"
+        }
+        if (exists) return
+        // Unknown UID is used only by JVM callers; retain a usable user entry in that case too.
+        val guestUid = uid.takeIf { it >= 0 } ?: 1000
+        val retained = lines.filterNot { it.substringBefore(':') == "user" }
+        val entry = "user:x:$guestUid:$guestUid:MorphStage:/home/user:/bin/bash"
+        RootfsConfigFiles.write(root, "etc/passwd", (retained + entry).joinToString("\n", postfix = "\n"))
     }
 
     private fun waitForHealth(client: KernelClient): String? {
@@ -248,5 +380,8 @@ class RuntimeBootstrapper(
         val DEFAULT_COMMAND = listOf(
             "/usr/bin/node", "/runtime/kernel/index.js",
         )
+        private const val LEGACY_STAGE0_ROOTFS_VERSION = "stage0-rootfs-v1"
+        private val FALLBACK_DNS_SERVERS = listOf("223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8")
+        private val VALID_DNS_IP_REGEX = Regex("^[0-9a-fA-F.:]+$")
     }
 }

@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: stage0-ci-${{ github.ref }}
@@ -30,6 +30,29 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: Check TypeScript erasable syntax across all kernel sources
+        run: |
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { spawnSync } from 'node:child_process';
+            import { stripTypeScriptTypes } from 'node:module';
+            const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+              const p = path.join(d, e.name);
+              return e.isDirectory() ? walk(p) : (e.name.endsWith('.ts') ? [p] : []);
+            });
+            const files = [...walk('linux-kernel/src'), ...walk('linux-kernel/test')];
+            for (const f of files) {
+              const stripped = stripTypeScriptTypes(fs.readFileSync(f, 'utf8'), { mode: 'strip', sourceUrl: f });
+              const res = spawnSync(process.execPath, ['--input-type=module', '--check'], { input: stripped, encoding: 'utf8' });
+              if (res.status !== 0) {
+                console.error('Syntax check failed for', f, res.stderr);
+                process.exit(1);
+              }
+            }
+            console.log('Erasable TypeScript syntax check passed for', files.length, 'files');
+          "
 
       - name: Run Linux microkernel test suite (AC-0-05/06/07/10/11/G-01)
         working-directory: linux-kernel
@@ -108,12 +131,27 @@ jobs:
             :app:testDebugUnitTest \
             --stacktrace
 
+      - name: Resolve Android NDK version for cache key
+        id: resolve-ndk
+        run: |
+          ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR=""
+          for d in "${ANDROID_SDK_DIR}"/ndk/29.* "${ANDROID_SDK_DIR}"/ndk/28.* "${ANDROID_SDK_DIR}"/ndk/27.*; do
+            if [ -d "${d}/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+              NDK_DIR="${d}"
+              break
+            fi
+          done
+          NDK_VER="$(basename "${NDK_DIR:-27.2.12479018}")"
+          echo "ndk_dir=${NDK_DIR}" >> "$GITHUB_OUTPUT"
+          echo "ndk_ver=${NDK_VER}" >> "$GITHUB_OUTPUT"
+
       - name: Cache compiled 16 KB arm64 PRoot binaries
         id: cache-proot
         uses: actions/cache@v4
         with:
           path: dist-proot-arm64
-          key: proot-arm64-16kb-${{ hashFiles('scripts/build_proot_arm64.sh') }}
+          key: proot-arm64-16kb-${{ runner.os }}-${{ steps.resolve-ndk.outputs.ndk_ver }}-${{ hashFiles('scripts/build_proot_arm64.sh') }}
 
       - name: Cross-compile real 16 KB arm64-v8a PRoot & Loader (GPL-2.0)
         if: steps.cache-proot.outputs.cache-hit != 'true'
@@ -121,12 +159,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential curl unzip python3
           ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          NDK_DIR=""
-          for d in "${ANDROID_SDK_DIR}"/ndk/29.* "${ANDROID_SDK_DIR}"/ndk/28.* "${ANDROID_SDK_DIR}"/ndk/27.*; do
-            if [ -d "${d}/toolchains/llvm/prebuilt/linux-x86_64" ]; then
-              NDK_DIR="${d}"
-            fi
-          done
+          NDK_DIR="${{ steps.resolve-ndk.outputs.ndk_dir }}"
           if [ -z "${NDK_DIR}" ]; then
             SDKMANAGER="$(find "${ANDROID_SDK_DIR}" -maxdepth 4 -type f -name sdkmanager 2>/dev/null | head -n 1)"
             set +o pipefail
@@ -156,7 +189,7 @@ jobs:
         working-directory: android
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Audit built APK ABI, real PRoot binary & 16 KB ELF alignment (AC-0-04)
+      - name: Audit built APK ABI, real PRoot/Loader binaries & 16 KB ELF alignment (AC-0-04)
         run: |
           APK_PATH="$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)"
           if [ -z "${APK_PATH}" ]; then
@@ -164,17 +197,14 @@ jobs:
             exit 1
           fi
           echo "APK_PATH=${APK_PATH}" >> "$GITHUB_ENV"
-          python3 scripts/check_16kb_alignment.py --apk "${APK_PATH}" --require-native-libs
-          python3 -c "
-          import zipfile, sys
-          with zipfile.ZipFile('${APK_PATH}') as z:
-              proot_info = z.getinfo('lib/arm64-v8a/libproot.so')
-              loader_info = z.getinfo('lib/arm64-v8a/libproot-loader.so')
-              print(f'Packaged libproot.so={proot_info.file_size} B, libproot-loader.so={loader_info.file_size} B')
-              if proot_info.file_size < 20000:
-                  print('ERROR: libproot.so in APK is still a stub (<20KB)!', file=sys.stderr)
-                  sys.exit(1)
-          "
+          python3 scripts/check_16kb_alignment.py \
+            --apk "${APK_PATH}" \
+            --require-native-libs \
+            --require-lib libproot.so \
+            --require-lib libproot-loader.so \
+            --min-lib-size libproot.so=20000 \
+            --min-lib-size libproot-loader.so=1024 \
+            --forbid-text "libproot-loader.so=MorphStage loader shim fixture"
 
       - name: Generate SHA256SUMS.txt & stage release artifacts
         run: |
@@ -205,8 +235,21 @@ jobs:
             android/app/build/reports/tests/
           retention-days: 14
 
+  publish-release:
+    name: Create GitHub Release on Version Tag
+    runs-on: ubuntu-latest
+    needs: android-build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: morphstage-stage0-arm64-debug
+          path: dist-stage0
+
       - name: Create GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |

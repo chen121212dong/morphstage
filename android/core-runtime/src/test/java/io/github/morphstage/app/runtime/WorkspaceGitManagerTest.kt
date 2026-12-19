@@ -108,4 +108,25 @@ class WorkspaceGitManagerTest {
         assertFalse(StoragePartitionManager.isWithinOrEqual(bad, pm.plugins))
         assertFalse(StoragePartitionManager.isWithinOrEqual(bad, pm.shell))
     }
+
+    @Test fun runGitDrainsBothPipesAndHonorsDeadline() {
+        val (pm, logger, _) = setup()
+        val noisyGit = File(tmp.root, "noisy-git.sh").apply {
+            writeText("#!/bin/sh\nhead -c 2097152 /dev/zero >&2\n")
+            setExecutable(true)
+        }
+        val noisy = WorkspaceGitManager(pm, logger, gitBinary = noisyGit.absolutePath, timeoutSeconds = 2)
+            .runGit(emptyList())
+        assertTrue("large stderr must be drained without blocking stdout collection", noisy.ok)
+        assertTrue("captured output must be bounded", noisy.stderr.contains("output truncated"))
+
+        val slowGit = File(tmp.root, "slow-git.sh").apply {
+            writeText("#!/bin/sh\nsleep 5\n")
+            setExecutable(true)
+        }
+        val timed = WorkspaceGitManager(pm, logger, gitBinary = slowGit.absolutePath, timeoutSeconds = 1)
+            .runGit(emptyList())
+        assertEquals(-1, timed.exitCode)
+        assertEquals("git timed out", timed.stderr)
+    }
 }

@@ -101,9 +101,18 @@ def audit_elf_bytes(data: bytes, name: str) -> ElfAuditResult:
     return ElfAuditResult(name, len(errors) == 0, errors, load_alignments)
 
 
-def audit_apk(apk_path: str, require_native_libs: bool = False) -> Tuple[bool, List[str], List[ElfAuditResult]]:
+def audit_apk(
+    apk_path: str,
+    require_native_libs: bool = False,
+    required_libs: List[str] | None = None,
+    min_lib_sizes: dict[str, int] | None = None,
+    forbidden_texts: dict[str, bytes] | None = None,
+) -> Tuple[bool, List[str], List[ElfAuditResult]]:
     errors: List[str] = []
     elf_results: List[ElfAuditResult] = []
+    required_libs = required_libs or []
+    min_lib_sizes = min_lib_sizes or {}
+    forbidden_texts = forbidden_texts or {}
 
     if not os.path.isfile(apk_path):
         return False, [f"APK file not found: {apk_path}"], []
@@ -119,12 +128,41 @@ def audit_apk(apk_path: str, require_native_libs: bool = False) -> Tuple[bool, L
         if require_native_libs and not lib_entries:
             errors.append("No native .so libraries found in APK (expected arm64-v8a native libs)")
 
+        arm64_sizes: dict[str, int] = {}
+        arm64_bytes: dict[str, bytes] = {}
         for entry in lib_entries:
+            info = zf.getinfo(entry)
             raw = zf.read(entry)
+            if entry.startswith("lib/arm64-v8a/"):
+                base = os.path.basename(entry)
+                arm64_sizes[base] = info.file_size
+                arm64_bytes[base] = raw
             res = audit_elf_bytes(raw, entry)
             elf_results.append(res)
             if not res.ok:
                 errors.extend(f"{entry}: {e}" for e in res.errors)
+
+        for req_lib in required_libs:
+            if req_lib not in arm64_sizes:
+                errors.append(f"Required arm64-v8a native library missing from APK: lib/arm64-v8a/{req_lib}")
+
+        for lib_name, min_bytes in min_lib_sizes.items():
+            actual = arm64_sizes.get(lib_name)
+            if actual is None:
+                errors.append(f"Required arm64-v8a native library missing for size check: lib/arm64-v8a/{lib_name}")
+            elif actual < min_bytes:
+                errors.append(
+                    f"lib/arm64-v8a/{lib_name} too small ({actual} B < {min_bytes} B; stub binary packaged?)"
+                )
+
+        for lib_name, needle in forbidden_texts.items():
+            raw = arm64_bytes.get(lib_name)
+            if raw is None:
+                errors.append(f"Required arm64-v8a native library missing for marker check: lib/arm64-v8a/{lib_name}")
+            elif needle in raw:
+                errors.append(
+                    f"lib/arm64-v8a/{lib_name} contains forbidden fixture/stub marker ({needle.decode('utf-8', 'replace')!r})"
+                )
 
     return len(errors) == 0, errors, elf_results
 
@@ -189,8 +227,40 @@ def run_self_test() -> int:
         ok2, errs2, _ = audit_apk(bad_abi_apk, require_native_libs=True)
         assert not ok2 and any("Disallowed ABIs" in e for e in errs2), "Expected multi-ABI APK to fail"
 
-    print("check_16kb_alignment.py self-test: ALL PASSED (5/5 cases)")
+        ok3, errs3, _ = audit_apk(good_apk, required_libs=["libproot.so", "libproot-loader.so"])
+        assert not ok3 and any("libproot-loader.so" in e for e in errs3), "Expected missing required lib to fail"
+
+        ok4, errs4, _ = audit_apk(good_apk, min_lib_sizes={"libproot.so": 20000})
+        assert not ok4 and any("too small" in e for e in errs4), "Expected undersized stub lib to fail"
+
+        stub_apk = os.path.join(tmpdir, "stub.apk")
+        with zipfile.ZipFile(stub_apk, "w") as zf:
+            zf.writestr("lib/arm64-v8a/libproot-loader.so", valid_elf + b"MorphStage loader shim fixture")
+        ok5, errs5, _ = audit_apk(stub_apk, forbidden_texts={"libproot-loader.so": b"MorphStage loader shim fixture"})
+        assert not ok5 and any("forbidden fixture/stub marker" in e for e in errs5), "Expected stub marker to fail"
+
+    print("check_16kb_alignment.py self-test: ALL PASSED (8/8 cases)")
     return 0
+
+
+def parse_min_lib_sizes(items: List[str]) -> dict[str, int]:
+    parsed: dict[str, int] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"Invalid --min-lib-size format (expected NAME=BYTES): {item}")
+        name, raw_bytes = item.split("=", 1)
+        parsed[name.strip()] = int(raw_bytes.strip())
+    return parsed
+
+
+def parse_forbidden_texts(items: List[str]) -> dict[str, bytes]:
+    parsed: dict[str, bytes] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"Invalid --forbid-text format (expected NAME=TEXT): {item}")
+        name, text = item.split("=", 1)
+        parsed[name.strip()] = text.encode("utf-8")
+    return parsed
 
 
 def main() -> int:
@@ -201,6 +271,24 @@ def main() -> int:
         "--require-native-libs",
         action="store_true",
         help="Fail APK check if no native .so libraries are packaged yet",
+    )
+    parser.add_argument(
+        "--require-lib",
+        action="append",
+        default=[],
+        help="Require specific arm64-v8a .so basename in APK (repeatable)",
+    )
+    parser.add_argument(
+        "--min-lib-size",
+        action="append",
+        default=[],
+        help="Require minimum uncompressed byte size for arm64-v8a .so, e.g. libproot.so=20000 (repeatable)",
+    )
+    parser.add_argument(
+        "--forbid-text",
+        action="append",
+        default=[],
+        help="Fail if arm64-v8a .so contains stub marker substring, e.g. libproot-loader.so=fixture (repeatable)",
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
     args = parser.parse_args()
@@ -215,7 +303,15 @@ def main() -> int:
     all_ok = True
 
     if args.apk:
-        ok, errs, elf_results = audit_apk(args.apk, require_native_libs=args.require_native_libs)
+        min_sizes = parse_min_lib_sizes(args.min_lib_size)
+        forbidden = parse_forbidden_texts(args.forbid_text)
+        ok, errs, elf_results = audit_apk(
+            args.apk,
+            require_native_libs=args.require_native_libs,
+            required_libs=args.require_lib,
+            min_lib_sizes=min_sizes,
+            forbidden_texts=forbidden,
+        )
         print(f"[APK] {args.apk}: {'PASS' if ok else 'FAIL'} ({len(elf_results)} native .so audited)")
         for res in elf_results:
             aligns = ", ".join(f"0x{a:x}" for a in res.load_alignments)

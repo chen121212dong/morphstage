@@ -60,4 +60,22 @@ class StoragePartitionManagerTest {
         assertTrue(StoragePartitionManager.isWithinOrEqual(File(bad.workspace, "data"), bad.workspace))
         assertFalse(StoragePartitionManager.isWithinOrEqual(bad.data, bad.workspace))
     }
+
+    @Test fun deleteRecursivelyRemovesDanglingSymlinkAndNeverFollowsDirectorySymlink() {
+        val dir = tmp.newFolder("del-symlink-dir")
+        val outside = tmp.newFolder("outside-protected-data")
+        val protectedFile = File(outside, "keep.txt").apply { writeText("precious") }
+        File(dir, "normal.txt").writeText("bye")
+        java.nio.file.Files.createSymbolicLink(File(dir, "link-to-outside").toPath(), outside.toPath())
+        java.nio.file.Files.createSymbolicLink(
+            File(dir, "dangling-link").toPath(),
+            File(tmp.root, "nonexistent-target").toPath(),
+        )
+
+        StoragePartitionManager.deleteRecursively(dir)
+
+        assertFalse(java.nio.file.Files.exists(dir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertTrue("deleteRecursively must never follow symlink into outside dir", protectedFile.exists())
+        assertEquals("precious", protectedFile.readText())
+    }
 }

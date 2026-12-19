@@ -18,6 +18,7 @@ export class HotReloadWatcher {
   private readonly watchers: fs.FSWatcher[] = [];
   private debounceTimer: NodeJS.Timeout | null = null;
   private pendingPath: string | null = null;
+  private suppressedUntilMs = 0;
   private enabled = false;
   private reloadCount = 0;
   private lastReloadAt: number | null = null;
@@ -116,9 +117,22 @@ export class HotReloadWatcher {
     };
   }
 
+  /** Temporarily suppresses automatic fs.watch reloads (e.g. around explicit git-rollback). */
+  public suppressAutoReload(durationMs = 500): void {
+    this.suppressedUntilMs = Math.max(this.suppressedUntilMs, Date.now() + Math.max(0, durationMs));
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+      this.pendingPath = null;
+    }
+  }
+
   private scheduleReload(changedPath: string): void {
+    if (Date.now() < this.suppressedUntilMs) {
+      return;
+    }
     const normalized = changedPath.replace(/\\/g, '/');
-    if (normalized.includes('/.git/') || normalized.endsWith('/.git')) {
+    if (shouldIgnoreWatchPath(normalized)) {
       return;
     }
     this.pendingPath = changedPath;
@@ -129,7 +143,31 @@ export class HotReloadWatcher {
       this.debounceTimer = null;
       const targetPath = this.pendingPath ?? '';
       this.pendingPath = null;
+      if (Date.now() < this.suppressedUntilMs) {
+        return;
+      }
       this.triggerManualReload('file-change', targetPath);
     }, this.debounceMs);
   }
+}
+
+function shouldIgnoreWatchPath(normalizedPath: string): boolean {
+  const lower = normalizedPath.toLowerCase();
+  if (
+    lower.includes('/.git/') ||
+    lower.endsWith('/.git') ||
+    lower.includes('/node_modules/') ||
+    lower.endsWith('/node_modules')
+  ) {
+    return true;
+  }
+  const baseName = lower.split('/').pop() ?? '';
+  return (
+    baseName.endsWith('.swp') ||
+    baseName.endsWith('.swo') ||
+    baseName.endsWith('.tmp') ||
+    baseName.endsWith('.part') ||
+    baseName.endsWith('~') ||
+    baseName === '.ds_store'
+  );
 }

@@ -34,6 +34,8 @@ fun interface RootfsProvider {
 }
 
 private const val MAX_METADATA_BYTES = 1024L * 1024L
+private const val MAX_EXTRACTED_BYTES = 1536L * 1024L * 1024L // 1.5 GiB extraction safety cap
+private const val MIN_FREE_SPACE_BYTES = 32L * 1024L * 1024L // basic free-space sanity check
 
 /**
  * Downloads a glibc arm64 rootfs shell archive with mirror fallback and HTTP Range resume,
@@ -51,6 +53,8 @@ class RootfsManager(
     private val maxAttemptsPerMirror: Int = 2,
     private val headerProvider: () -> Map<String, String> = { emptyMap() },
     private val onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+    private val rootfsVersion: String? = null,
+    private val nodeVersion: String? = null,
 ) : RootfsProvider {
     private val expected = expectedSha256.trim().lowercase(Locale.ROOT)
 
@@ -224,8 +228,10 @@ class RootfsManager(
         try {
             if (staging.exists()) StoragePartitionManager.deleteRecursively(staging)
             if (!staging.mkdirs()) throw IOException("Unable to create staging dir")
+            assertEnoughFreeSpace(staging, finalArchive.length())
             extractArchive(finalArchive, staging)
             validateGlibcArm64(staging)
+            writeRootfsMarker(staging, result.sha256)
             val swap = partitions.replaceRootfsBase(staging)
             logger.info("rootfs", "Rootfs verified and activated", mapOf(
                 "sha256" to result.sha256,
@@ -240,6 +246,22 @@ class RootfsManager(
                 "error" to (e.message ?: e.javaClass.simpleName),
             ))
             throw e
+        }
+    }
+
+    /**
+     * Basic free-space guard before extraction. Android reports 0 when the size is unknown,
+     * in which case we skip the check rather than rejecting an otherwise valid device.
+     */
+    private fun assertEnoughFreeSpace(dir: File, archiveBytes: Long) {
+        val usable = runCatching { dir.usableSpace }.getOrDefault(0L)
+        if (usable <= 0L) return
+        val required = maxOf(MIN_FREE_SPACE_BYTES, minOf(MAX_EXTRACTED_BYTES, archiveBytes * 2))
+        if (usable < required) {
+            throw IOException(
+                "Insufficient storage for rootfs extraction: ${usable / (1024 * 1024)} MiB available, " +
+                    "${required / (1024 * 1024)} MiB required",
+            )
         }
     }
 
@@ -275,17 +297,97 @@ class RootfsManager(
         }
     }
 
+    private fun writeRootfsMarker(root: File, sha256: String) {
+        val obj = com.google.gson.JsonObject().apply {
+            addProperty("version", rootfsVersion ?: "unknown")
+            addProperty("sha256", sha256)
+            addProperty("nodeVersion", nodeVersion ?: "unknown")
+            addProperty("activatedAtMs", System.currentTimeMillis())
+        }
+        RootfsConfigFiles.write(root, ROOTFS_MARKER_FILE, obj.toString())
+    }
+
+    /**
+     * Guards against archive symlink-parent write escapes (including chained and multi-segment
+     * symlinks) while allowing legitimate Debian usrmerge relative symlinks (e.g. `bin -> usr/bin`)
+     * that remain strictly within [dest].
+     */
+    private fun assertNoSymlinkParentEscape(dest: File, target: File, rawName: String) {
+        val destPath = dest.canonicalFile.toPath().normalize()
+        val rawDestPath = dest.absoluteFile.toPath().normalize()
+        val rawTargetPath = target.absoluteFile.toPath().normalize()
+        val rel = rawDestPath.relativize(rawTargetPath)
+        val parentCount = (rel.nameCount - 1).coerceAtLeast(0)
+        if (parentCount == 0) return
+
+        val queue = ArrayDeque<String>()
+        for (i in 0 until parentCount) queue.addLast(rel.getName(i).toString())
+        var cursor = destPath
+        var hops = 0
+        while (queue.isNotEmpty()) {
+            val seg = queue.removeFirst()
+            if (seg.isEmpty() || seg == ".") continue
+            if (seg == "..") {
+                cursor = cursor.parent ?: throw MuslRootfsException("Archive entry escapes staging dir: $rawName")
+                if (!cursor.startsWith(destPath)) {
+                    throw MuslRootfsException("Archive entry writes through escaping symlink: $rawName")
+                }
+                continue
+            }
+            cursor = cursor.resolve(seg)
+            if (java.nio.file.Files.isSymbolicLink(cursor)) {
+                if (++hops > 16) {
+                    throw MuslRootfsException("Archive entry exceeds symlink hop limit: $rawName")
+                }
+                val linkDest = java.nio.file.Files.readSymbolicLink(cursor)
+                if (linkDest.isAbsolute) {
+                    throw MuslRootfsException("Archive entry writes through absolute symlink: $rawName")
+                }
+                cursor = cursor.parent ?: destPath
+                val parts = linkDest.toString().replace('\\', '/').split('/').filter { it.isNotEmpty() }
+                for (idx in parts.indices.reversed()) {
+                    queue.addFirst(parts[idx])
+                }
+            }
+        }
+        if (!cursor.startsWith(destPath)) {
+            throw MuslRootfsException("Archive entry writes through escaping symlink: $rawName")
+        }
+    }
+
     private fun extractZip(archive: File, dest: File) {
+        var totalExtracted = 0L
         ZipInputStream(BufferedInputStream(archive.inputStream())).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 checkForbiddenPath(entry.name)
                 val target = safeTarget(dest, entry.name)
+                assertNoSymlinkParentEscape(dest, target, entry.name)
                 if (entry.isDirectory) {
-                    target.mkdirs()
+                    if (java.nio.file.Files.isSymbolicLink(target.toPath())) {
+                        throw MuslRootfsException("Archive directory collides with symlink: ${entry.name}")
+                    }
+                    if (!target.exists() && !target.mkdirs()) {
+                        throw IOException("Unable to create rootfs directory: ${entry.name}")
+                    }
+                    if (!java.nio.file.Files.isDirectory(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        throw IOException("Rootfs directory entry is not a directory: ${entry.name}")
+                    }
                 } else {
                     target.parentFile?.mkdirs()
-                    target.outputStream().buffered().use { zip.copyTo(it) }
+                    java.nio.file.Files.deleteIfExists(target.toPath())
+                    target.outputStream().buffered().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = zip.read(buf)
+                            if (n < 0) break
+                            totalExtracted += n
+                            if (totalExtracted > MAX_EXTRACTED_BYTES) {
+                                throw IOException("Rootfs archive extracted size exceeds limit")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
                 }
                 zip.closeEntry()
             }
@@ -293,6 +395,7 @@ class RootfsManager(
     }
 
     private fun extractTar(input: InputStream, dest: File) {
+        var totalExtracted = 0L
         input.use { stream ->
             val header = ByteArray(512)
             var pendingLongName: String? = null
@@ -337,38 +440,77 @@ class RootfsManager(
                 val isDirectory = typeFlag == '5' || fullName.endsWith("/")
 
                 if (isDirectory) {
-                    target.mkdirs()
-                    applyMode(target, mode, isDirectory = true)
+                    assertNoSymlinkParentEscape(dest, target, fullName)
+                    if (java.nio.file.Files.isSymbolicLink(target.toPath())) {
+                        // Allow legitimate Debian usrmerge relative symlinks (e.g. bin -> usr/bin)
+                        // that stay strictly inside dest; reject absolute or escaping symlinks.
+                        assertNoSymlinkParentEscape(dest, File(target, "__dir__"), fullName)
+                    } else {
+                        if (!target.exists() && !target.mkdirs() && !target.isDirectory) {
+                            throw IOException("Unable to create rootfs directory: $fullName")
+                        }
+                        if (!java.nio.file.Files.isDirectory(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                            throw IOException("Rootfs directory entry is not a directory: $fullName")
+                        }
+                        applyMode(target, mode, isDirectory = true)
+                    }
                     pendingLongLink = null
                     pendingPaxLink = null
                 } else if (typeFlag == '2') {
                     val link = pendingPaxLink ?: pendingLongLink ?: cString(header, 157, 100)
                     pendingLongLink = null
                     pendingPaxLink = null
+                    assertNoSymlinkParentEscape(dest, target, fullName)
                     target.parentFile?.mkdirs()
-                    // Symlinks inside a rootfs commonly point outside the extraction dir
-                    // (absolute guest paths such as /usr/lib/...). Keep the link text literal;
-                    // safeTarget() is intentionally NOT applied to symlink targets.
-                    runCatching {
-                        if (!target.exists()) {
-                            java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath())
-                        }
-                    }.getOrNull()
+                    // Symlinks inside a rootfs commonly point to absolute guest paths (e.g. /usr/lib/...).
+                    // Keep the link text literal; writes through escaping links are blocked by assertNoSymlinkParentEscape.
+                    java.nio.file.Files.deleteIfExists(target.toPath())
+                    try {
+                        java.nio.file.Files.createSymbolicLink(target.toPath(), File(link).toPath())
+                    } catch (t: Throwable) {
+                        throw IOException("Unable to create rootfs symlink: $fullName", t)
+                    }
                 } else if (typeFlag == '1') {
                     val linkName = pendingPaxLink ?: pendingLongLink ?: cString(header, 157, 100)
                     pendingLongLink = null
                     pendingPaxLink = null
+                    assertNoSymlinkParentEscape(dest, target, fullName)
+                    val linkTarget = safeTarget(dest, linkName)
+                    assertNoSymlinkParentEscape(dest, linkTarget, linkName)
                     target.parentFile?.mkdirs()
-                    runCatching {
-                        val linkTarget = safeTarget(dest, linkName)
-                        if (!target.exists() && linkTarget.exists()) {
-                            java.nio.file.Files.createLink(target.toPath(), linkTarget.toPath())
+                    if (!java.nio.file.Files.isRegularFile(linkTarget.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        throw IOException("Hardlink target is missing or unsafe: $linkName")
+                    }
+                    java.nio.file.Files.deleteIfExists(target.toPath())
+                    val linked = runCatching {
+                        java.nio.file.Files.createLink(target.toPath(), linkTarget.toPath())
+                        true
+                    }.getOrDefault(false)
+                    if (!linked) {
+                        // Fallback copy when Android SELinux/filesystem restricts link(2),
+                        // preserving git-core and other hardlinked binaries.
+                        val linkSize = linkTarget.length()
+                        totalExtracted += linkSize
+                        if (totalExtracted > MAX_EXTRACTED_BYTES) {
+                            throw IOException("Rootfs archive extracted size exceeds limit")
                         }
-                    }.getOrNull()
+                        java.nio.file.Files.copy(
+                            linkTarget.toPath(),
+                            target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        )
+                        if (linkTarget.canExecute()) target.setExecutable(true, false)
+                    }
                 } else if (typeFlag == '0' || typeFlag == '\u0000') {
                     pendingLongLink = null
                     pendingPaxLink = null
+                    assertNoSymlinkParentEscape(dest, target, fullName)
+                    if (size < 0 || totalExtracted + size > MAX_EXTRACTED_BYTES) {
+                        throw IOException("Rootfs archive extracted size exceeds limit: $fullName")
+                    }
+                    totalExtracted += size
                     target.parentFile?.mkdirs()
+                    java.nio.file.Files.deleteIfExists(target.toPath())
                     writeEntryBytes(stream, size, fullName, target)
                     applyMode(target, mode, isDirectory = false)
                 } else {
@@ -406,6 +548,7 @@ class RootfsManager(
                 val toRead = minOf(buffer.size.toLong(), remaining).toInt()
                 val n = stream.read(buffer, 0, toRead)
                 if (n < 0) throw IOException("Truncated tar entry: $entryName")
+                if (n == 0) continue
                 out.write(buffer, 0, n)
                 remaining -= n
             }
@@ -447,11 +590,13 @@ class RootfsManager(
         var remaining = bytesToSkip
         while (remaining > 0L) {
             val skipped = stream.skip(remaining)
-            if (skipped <= 0L) {
-                if (stream.read() < 0) break else remaining--
-            } else {
+            if (skipped > 0L) {
                 remaining -= skipped
+                continue
             }
+            val byte = stream.read()
+            if (byte < 0) throw IOException("Truncated tar entry padding")
+            remaining--
         }
     }
 
@@ -460,6 +605,7 @@ class RootfsManager(
         while (total < buffer.size) {
             val n = stream.read(buffer, total, buffer.size - total)
             if (n < 0) break
+            if (n == 0) continue
             total += n
         }
         return total
@@ -508,5 +654,9 @@ class RootfsManager(
         // `ld-linux-aarch64.so.1` is commonly a symlink (relative or absolute guest path), so
         // accept an existing entry or the real versioned loader file under multiarch dirs.
         logger.debug("rootfs", "glibc loader located", mapOf("loader" to loader))
+    }
+
+    companion object {
+        const val ROOTFS_MARKER_FILE = ".morphstage-rootfs.json"
     }
 }

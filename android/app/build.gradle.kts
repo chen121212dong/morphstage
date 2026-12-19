@@ -94,47 +94,50 @@ dependencies {
  */
 val syncMorphstageRuntimeAssets by tasks.registering {
     group = "morphstage"
-    description = "Sync kernel, default-stage and rootfs manifest into generated APK assets"
+    description = "Sync kernel, all built-in plugins, and rootfs manifest into generated APK assets"
     val repoRoot = rootProject.projectDir.parentFile
     val outDir = layout.buildDirectory.dir("generated/morphstageRuntimeAssets/morphstage-runtime")
     val bundleScript = File(repoRoot, "scripts/bundle_kernel_assets.mjs")
+    val kernelNodeModules = File(repoRoot, "linux-kernel/node_modules")
     inputs.dir(File(repoRoot, "linux-kernel/src"))
     inputs.file(File(repoRoot, "linux-kernel/package.json"))
-    inputs.dir(File(repoRoot, "plugins-builtin/default-stage"))
+    inputs.dir(File(repoRoot, "plugins-builtin"))
     inputs.file(File(repoRoot, "scripts/rootfs-manifest.json"))
     if (bundleScript.exists()) inputs.file(bundleScript)
+    if (kernelNodeModules.exists()) inputs.dir(kernelNodeModules)
     outputs.dir(outDir)
     doLast {
         val out = outDir.get().asFile
         if (out.exists()) out.deleteRecursively()
         out.mkdirs()
         if (bundleScript.exists()) {
-            try {
-                val process = ProcessBuilder("node", bundleScript.absolutePath, "--out", out.absolutePath)
-                    .directory(repoRoot)
-                    .redirectErrorStream(true)
-                    .start()
-                val log = process.inputStream.bufferedReader().readText()
-                val exit = process.waitFor()
-                if (exit != 0) {
-                    logger.warn("bundle_kernel_assets.mjs failed ($exit); using raw TypeScript fallback: $log")
-                }
-            } catch (t: Throwable) {
-                logger.warn("bundle_kernel_assets.mjs unavailable (${t.message}); using raw TypeScript fallback")
+            val process = ProcessBuilder("node", bundleScript.absolutePath, "--out", out.absolutePath)
+                .directory(repoRoot)
+                .redirectErrorStream(true)
+                .start()
+            val log = process.inputStream.bufferedReader().readText()
+            val exit = process.waitFor()
+            if (exit != 0) {
+                throw org.gradle.api.GradleException("bundle_kernel_assets.mjs failed (exit=$exit): $log")
             }
         }
-        if (!File(out, "kernel/index.js").exists() ||
-            !File(out, "plugins-builtin/default-stage/index.html").exists()
-        ) {
-            // Clean any partial bundler output before writing the fallback tree.
+        if (!File(out, "kernel/index.js").exists()) {
             File(out, "kernel").deleteRecursively()
-            File(out, "plugins-builtin").deleteRecursively()
-            // Fallback when the bundler is absent: copy the raw TypeScript tree (Node 24 runs it directly).
+            // Raw TypeScript tree fallback (Node 24 executes erasable TypeScript natively).
             File(repoRoot, "linux-kernel/src").copyRecursively(File(out, "kernel/src"), overwrite = true)
             File(repoRoot, "linux-kernel/package.json").copyTo(File(out, "kernel/package.json"), overwrite = true)
-            File(repoRoot, "plugins-builtin/default-stage").copyRecursively(
-                File(out, "plugins-builtin/default-stage"), overwrite = true
-            )
+            if (kernelNodeModules.exists()) {
+                kernelNodeModules.copyRecursively(File(out, "kernel/node_modules"), overwrite = true)
+            }
+        }
+        // Sync ALL built-in plugins (default-stage plus future Stage 1/2 games, chatroom, local Eruda).
+        val outPlugins = File(out, "plugins-builtin")
+        if (!File(outPlugins, "default-stage/index.html").exists()) {
+            outPlugins.deleteRecursively()
+            File(repoRoot, "plugins-builtin").copyRecursively(outPlugins, overwrite = true)
+        }
+        if (!File(outPlugins, "default-stage/index.html").exists()) {
+            throw org.gradle.api.GradleException("Missing required built-in plugin asset: plugins-builtin/default-stage/index.html")
         }
         // Always pin the repository manifest into the generated asset tree.
         File(repoRoot, "scripts/rootfs-manifest.json").copyTo(

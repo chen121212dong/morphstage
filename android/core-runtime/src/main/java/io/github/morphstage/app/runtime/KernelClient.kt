@@ -11,6 +11,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.File
 import java.security.SecureRandom
 import java.util.UUID
@@ -85,9 +87,17 @@ class KernelClient(
             block()
         }.apply { isDaemon = true; start() }
     },
+    private val callTimeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
+    private val allowRemote: Boolean = false,
 ) {
     private val normalizedBase: String = normalizeBaseUrl(baseUrl)
     private val wsUrl: String = normalizedBase.replaceFirst("http://", "ws://").replaceFirst("https://", "wss://") + "/ws"
+    private val boundedHttpClient = httpClient.newBuilder()
+        .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
+    private val boundedWebSocketClient = webSocketClient.newBuilder()
+        .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
     val token: String = authToken ?: generateToken()
 
     private val gsonParser = JsonParser()
@@ -101,11 +111,20 @@ class KernelClient(
     private val reconnectAttempts = AtomicInteger(0)
     private val reconnectCounter = AtomicInteger(0)
     @Volatile private var socket: WebSocket? = null
+    private val connectionLock = Any()
+    private var socketGeneration = 0L
+    private var reconnectScheduleGeneration = 0L
+    private var activeConnection: SocketConnection? = null
+
+    private class SocketConnection(val generation: Long) {
+        var socket: WebSocket? = null
+    }
 
     init {
         logger?.sanitizer?.registerSecret(token)
+        require(callTimeoutMs > 0) { "Kernel call timeout must be positive" }
         require(Regex("^[0-9a-f]{64}$").matches(token)) { "Auth token must be 64 lowercase hex characters" }
-        require(isLoopbackUrl(normalizedBase)) {
+        require(allowRemote || isLoopbackUrl(normalizedBase)) {
             "Stage 0 kernel client only binds loopback 127.0.0.1"
         }
     }
@@ -129,8 +148,8 @@ class KernelClient(
 
     private fun execute(request: Request, quiet: Boolean = false): KernelCallResult<JsonElement> {
         return try {
-            httpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
+            boundedHttpClient.newCall(request).execute().use { response ->
+                val body = readBodyBounded(response)
                 if (!response.isSuccessful) {
                     if (!quiet) {
                         logger?.warn("kernel-http", "Kernel request rejected", mapOf(
@@ -156,6 +175,24 @@ class KernelClient(
         val parsed = runCatching { gsonParser.parse(body).asJsonObject }.getOrNull()
         val msg = parsed?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
         return msg ?: "HTTP $code"
+    }
+
+    private fun readBodyBounded(response: Response): String {
+        val body = response.body ?: return ""
+        val output = ByteArrayOutputStream()
+        val input = body.byteStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var total = 0
+        while (true) {
+            val count = input.read(buffer, 0, minOf(buffer.size, MAX_HTTP_RESPONSE_BYTES + 1 - total))
+            if (count < 0) break
+            total += count
+            if (total > MAX_HTTP_RESPONSE_BYTES) {
+                throw IOException("Kernel response exceeds the configured size limit")
+            }
+            output.write(buffer, 0, count)
+        }
+        return output.toString(Charsets.UTF_8.name())
     }
 
     fun health(quiet: Boolean = false): KernelCallResult<KernelHealth> {
@@ -241,58 +278,131 @@ class KernelClient(
      * and is never logged. Reconnect uses exponential backoff and stops after [close].
      */
     fun connect() {
-        if (closed.get()) return
-        if (connected.get() || connecting.get()) return
-        if (!connecting.compareAndSet(false, true)) return
+        val connection = synchronized(connectionLock) {
+            if (closed.get() || connected.get() || connecting.get()) return
+            reconnectScheduleGeneration++
+            reconnectScheduled.set(false)
+            connecting.set(true)
+            SocketConnection(++socketGeneration).also { activeConnection = it }
+        }
         emitState(KernelConnectionState.CONNECTING)
         val request = Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer $token")
             .build()
         try {
-            socket = webSocketClient.newWebSocket(request, object : WebSocketListener() {
+            val created = boundedWebSocketClient.newWebSocket(request, object : WebSocketListener() {
+                private fun isCurrent(webSocket: WebSocket? = null): Boolean = synchronized(connectionLock) {
+                    if (activeConnection !== connection || connection.generation != socketGeneration || closed.get()) {
+                        false
+                    } else if (webSocket == null) {
+                        true
+                    } else {
+                        // Before onOpen/assignment the connection has no socket reference yet;
+                        // after that point every callback must belong to the exact current socket.
+                        (connection.socket == null || connection.socket === webSocket) &&
+                            (socket == null || socket === webSocket)
+                    }
+                }
+
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    connecting.set(false)
-                    reconnectScheduled.set(false)
-                    connected.set(true)
-                    reconnectAttempts.set(0)
+                    val accepted = synchronized(connectionLock) {
+                        if (activeConnection !== connection ||
+                            connection.generation != socketGeneration || closed.get()
+                        ) {
+                            false
+                        } else {
+                            connection.socket = webSocket
+                            socket = webSocket
+                            connecting.set(false)
+                            reconnectScheduled.set(false)
+                            connected.set(true)
+                            reconnectAttempts.set(0)
+                            true
+                        }
+                    }
+                    if (!accepted) {
+                        webSocket.close(1000, "stale connection")
+                        return
+                    }
                     emitState(KernelConnectionState.CONNECTED)
                     logger?.info("kernel-ws", "WebSocket connected")
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (!isCurrent(webSocket)) return
+                    if (text.length > MAX_WS_MESSAGE_CHARS) {
+                        logger?.warn("kernel-ws", "WebSocket message exceeds the size limit", mapOf("characters" to text.length))
+                        webSocket.close(1009, "message too large")
+                        return
+                    }
                     handleIncoming(text)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    // A stale socket from a previous generation must never close/take over the
+                    // currently active connection.
+                    if (!isCurrent(webSocket)) return
                     webSocket.close(1000, null)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    connecting.set(false)
-                    connected.set(false)
-                    scheduleReconnect("closed:$code")
+                    if (!isCurrent(webSocket)) return
+                    if (finishConnection(connection, webSocket)) {
+                        scheduleReconnect("closed:$code", connection.generation)
+                    }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    connecting.set(false)
-                    connected.set(false)
+                    if (!isCurrent(webSocket)) return
+                    if (!finishConnection(connection, webSocket)) return
                     logger?.warn("kernel-ws", "WebSocket failure", mapOf(
                         "error" to (t.message ?: t.javaClass.simpleName),
                         "status" to (response?.code ?: 0),
                     ))
-                    scheduleReconnect("failure:${t.javaClass.simpleName}")
+                    scheduleReconnect("failure:${t.javaClass.simpleName}", connection.generation)
                 }
             })
+            val accepted = synchronized(connectionLock) {
+                if (activeConnection === connection && !closed.get()) {
+                    connection.socket = created
+                    socket = created
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!accepted) created.cancel()
         } catch (t: Throwable) {
-            connecting.set(false)
-            connected.set(false)
+            val current = synchronized(connectionLock) {
+                if (activeConnection !== connection || connection.generation != socketGeneration) false else {
+                    activeConnection = null
+                    socket = null
+                    connecting.set(false)
+                    connected.set(false)
+                    true
+                }
+            }
+            if (!current) return
             logger?.warn("kernel-ws", "WebSocket creation failed", mapOf(
                 "error" to (t.message ?: t.javaClass.simpleName),
             ))
-            scheduleReconnect("create:${t.javaClass.simpleName}")
+            scheduleReconnect("create:${t.javaClass.simpleName}", connection.generation)
         }
     }
+
+    private fun finishConnection(connection: SocketConnection, webSocket: WebSocket): Boolean =
+        synchronized(connectionLock) {
+            if (activeConnection !== connection || connection.generation != socketGeneration ||
+                (connection.socket != null && connection.socket !== webSocket) ||
+                (socket != null && socket !== webSocket)
+            ) return@synchronized false
+            activeConnection = null
+            if (socket === webSocket) socket = null
+            connecting.set(false)
+            connected.set(false)
+            true
+        }
 
     fun sendPing() {
         val envelope = JsonObject().apply {
@@ -305,25 +415,45 @@ class KernelClient(
     }
 
     fun close() {
-        closed.set(true)
-        connected.set(false)
-        connecting.set(false)
-        reconnectScheduled.set(false)
-        socket?.close(1000, "client shutdown")
-        socket = null
+        val toClose = synchronized(connectionLock) {
+            closed.set(true)
+            socketGeneration++
+            val current = socket ?: activeConnection?.socket
+            activeConnection = null
+            connected.set(false)
+            connecting.set(false)
+            reconnectScheduled.set(false)
+            socket = null
+            current
+        }
+        toClose?.close(1000, "client shutdown")
         emitState(KernelConnectionState.DISCONNECTED)
     }
 
-    private fun scheduleReconnect(reason: String) {
-        if (closed.get()) return
-        if (!reconnectScheduled.compareAndSet(false, true)) return
-        val attempt = reconnectAttempts.incrementAndGet()
+    private fun scheduleReconnect(reason: String, failedGeneration: Long) {
+        val scheduleGeneration: Long
+        val attempt: Int
+        synchronized(connectionLock) {
+            if (closed.get() || socketGeneration != failedGeneration || activeConnection != null) return
+            if (!reconnectScheduled.compareAndSet(false, true)) return
+            scheduleGeneration = ++reconnectScheduleGeneration
+            attempt = reconnectAttempts.incrementAndGet()
+        }
         emitState(KernelConnectionState.RECONNECTING)
         val delay = (reconnectBaseDelayMs * (1L shl minOf(attempt - 1, 5))).coerceAtMost(reconnectMaxDelayMs)
         logger?.info("kernel-ws", "Scheduling WebSocket reconnect", mapOf("attempt" to attempt, "delayMs" to delay, "reason" to reason))
         scheduler(delay) {
-            reconnectScheduled.set(false)
-            if (!closed.get()) connect()
+            val shouldConnect = synchronized(connectionLock) {
+                if (closed.get() || reconnectScheduleGeneration != scheduleGeneration ||
+                    socketGeneration != failedGeneration || activeConnection != null
+                ) {
+                    false
+                } else {
+                    reconnectScheduled.set(false)
+                    true
+                }
+            }
+            if (shouldConnect) connect()
         }
     }
 
@@ -397,6 +527,9 @@ class KernelClient(
     companion object {
         const val DEFAULT_PORT = 18765
         const val DEFAULT_BASE_URL = "http://127.0.0.1:$DEFAULT_PORT"
+        private const val DEFAULT_CALL_TIMEOUT_MS = 30_000L
+        private const val MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+        private const val MAX_WS_MESSAGE_CHARS = 1024 * 1024
         private const val MAX_SEEN_IDS = 500
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
@@ -416,7 +549,11 @@ class KernelClient(
         }
 
         fun isLoopbackUrl(url: String): Boolean {
-            val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return false
+            // URI.host keeps IPv6 brackets ("[::1]") on some JDK versions; normalize both forms.
+            val host = runCatching { java.net.URI(url).host }.getOrNull()
+                ?.trim()
+                ?.trim('[', ']')
+                ?: return false
             return host == "127.0.0.1" || host == "localhost" || host == "::1"
         }
     }

@@ -58,15 +58,20 @@ export class MorphStageKernelServer {
     this.mcpHub = new Stage0McpHubStub();
     this.stageAssets = new StageAssetResolver(this.partitions.paths.shell, config.builtinStageDir);
 
-    this.wsHub = new KernelWebSocketHub(this.tokenManager, this.logger, (client) => {
-      client.sendEnvelope(
-        this.wsHub.createEnvelope('kernel.ready', {
-          version: KERNEL_VERSION,
-          uptimeMs: Date.now() - this.startedAtMs,
-          hotReload: this.hotReload.getSummary(),
-        })
-      );
-    });
+    this.wsHub = new KernelWebSocketHub(
+      this.tokenManager,
+      this.logger,
+      (client) => {
+        client.sendEnvelope(
+          this.wsHub.createEnvelope('kernel.ready', {
+            version: KERNEL_VERSION,
+            uptimeMs: Date.now() - this.startedAtMs,
+            hotReload: this.hotReload.getSummary(),
+          })
+        );
+      },
+      () => this.getAllowedOrigins()
+    );
 
     this.hotReload = new HotReloadWatcher({
       watchDirs: [this.partitions.paths.shell, this.partitions.paths.plugins],
@@ -78,7 +83,18 @@ export class MorphStageKernelServer {
     });
 
     this.server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
+      this.handleHttpRequest(req, res).catch((err) => {
+        const message = err instanceof Error ? err.message : 'Internal server error';
+        this.logger.error('http', 'Unhandled request error', { error: message });
+        if (!res.headersSent && !res.writableEnded) {
+          this.sendJson(res, 500, {
+            error: 'INTERNAL_ERROR',
+            message: this.logger.getSanitizer().sanitizeString(message),
+          });
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
     });
 
     this.server.on('upgrade', (req, socket, head) => {
@@ -88,7 +104,7 @@ export class MorphStageKernelServer {
 
   public async start(): Promise<StartedKernelInfo> {
     const startBegin = Date.now();
-    this.git.ensureInitialized();
+    await this.git.ensureInitialized();
     if (this.config.enableHotReload) {
       this.hotReload.start();
     }
@@ -109,12 +125,13 @@ export class MorphStageKernelServer {
 
     const address = this.server.address() as AddressInfo;
     const host = address.address === '::' ? '127.0.0.1' : address.address;
+    const urlHost = formatHostForUrl(host);
     const port = address.port;
     this.boundInfo = {
       host,
       port,
-      baseUrl: `http://${host}:${port}`,
-      wsUrl: `ws://${host}:${port}/ws`,
+      baseUrl: `http://${urlHost}:${port}`,
+      wsUrl: `ws://${urlHost}:${port}/ws`,
     };
 
     this.logger.recordStartupComplete(Date.now() - startBegin);
@@ -132,9 +149,20 @@ export class MorphStageKernelServer {
     if (!this.server.listening) {
       return;
     }
-    await new Promise<void>((resolve, reject) => {
-      this.server.close((err) => (err ? reject(err) : resolve()));
-    });
+    // Close idle HTTP/1.1 keep-alive connections immediately so graceful shutdown
+    // finishes well within ProotLauncher's 1.5s SIGTERM grace window.
+    this.server.closeIdleConnections();
+    const forceCloseTimer = setTimeout(() => {
+      this.server.closeAllConnections();
+    }, 500);
+    forceCloseTimer.unref();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.server.close((err) => (err ? reject(err) : resolve()));
+      });
+    } finally {
+      clearTimeout(forceCloseTimer);
+    }
     this.logger.info('server', 'MorphStage Linux kernel stopped');
   }
 
@@ -142,19 +170,86 @@ export class MorphStageKernelServer {
     return this.boundInfo;
   }
 
+  public getAllowedOrigins(): ReadonlySet<string> {
+    const origins = new Set<string>();
+    const info = this.boundInfo;
+    const port = info?.port ?? this.config.port;
+    const host = info?.host ?? this.config.host;
+    if (port <= 0) {
+      return origins;
+    }
+    const formatted = formatHostForUrl(host).toLowerCase();
+    origins.add(`http://${formatted}:${port}`);
+    origins.add(`https://${formatted}:${port}`);
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+      origins.add(`http://127.0.0.1:${port}`);
+      origins.add(`https://127.0.0.1:${port}`);
+      origins.add(`http://localhost:${port}`);
+      origins.add(`https://localhost:${port}`);
+      origins.add(`http://[::1]:${port}`);
+      origins.add(`https://[::1]:${port}`);
+    }
+    return origins;
+  }
+
+  private verifyStageOriginIfCookieOnly(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
+    if (this.tokenManager.verifyRequestBearer(req)) {
+      return true;
+    }
+    // Cookie-authenticated browser requests: reject cross-site and cross-port same-site
+    // (same-origin page fetches send "same-origin"; top-level loadUrl sends "none").
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (typeof secFetchSite === 'string') {
+      const site = secFetchSite.toLowerCase();
+      if (site === 'cross-site' || site === 'same-site') {
+        this.logger.warn('auth', 'Rejected non-same-origin cookie HTTP request', { pathname, secFetchSite });
+        this.sendJson(res, 403, { error: 'FORBIDDEN_ORIGIN', message: 'Cross-site or cross-port cookie requests are forbidden' });
+        return false;
+      }
+    }
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.length > 0) {
+      let normalized = '';
+      try {
+        normalized = new URL(originHeader).origin.toLowerCase();
+      } catch {
+        normalized = '';
+      }
+      if (!normalized || !this.getAllowedOrigins().has(normalized)) {
+        this.logger.warn('auth', 'Rejected cookie HTTP request with disallowed Origin', {
+          pathname,
+          origin: originHeader,
+        });
+        this.sendJson(res, 403, { error: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin header' });
+        return false;
+      }
+    }
+    return true;
+  }
+
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
     const rawPathname = rawUrl.split('?')[0] ?? '/';
-    const parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
-    const pathname = parsedUrl.pathname;
+    let pathname = rawPathname;
 
     try {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
+      } catch {
+        throw new HttpInputError(400, 'Malformed request URL');
+      }
+      pathname = parsedUrl.pathname;
+
       // Stage static assets (/stage and /stage/*): accept Bearer header OR HttpOnly session cookie
       // Inspect rawPathname so encoded or unnormalized dot-segments under /stage/ are explicitly rejected with 403.
       if (rawPathname === '/stage' || rawPathname.startsWith('/stage/')) {
         if (!this.tokenManager.verifyStageRequest(req)) {
           this.sendUnauthorized(res, rawPathname);
+          return;
+        }
+        if (!this.verifyStageOriginIfCookieOnly(req, res, rawPathname)) {
           return;
         }
         if (rawPathname === '/stage') {
@@ -166,7 +261,7 @@ export class MorphStageKernelServer {
           this.sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED', message: 'Only GET/HEAD allowed for /stage/*' });
           return;
         }
-        this.serveStageAsset(rawPathname, method, res);
+        await this.serveStageAsset(rawPathname, method, res);
         return;
       }
 
@@ -191,6 +286,9 @@ export class MorphStageKernelServer {
           this.sendUnauthorized(res, pathname);
           return;
         }
+        if (!this.verifyStageOriginIfCookieOnly(req, res, pathname)) {
+          return;
+        }
         if (pathname === '/api/v1/health') {
           const payload: HealthResponse = {
             ok: true,
@@ -205,12 +303,13 @@ export class MorphStageKernelServer {
           return;
         }
         if (pathname === '/api/v1/status') {
-          const gitSummary = this.git.getStatus();
+          const gitSummary = await this.git.getStatus();
           const payload: KernelStatusResponse = {
             status: 'ready',
             version: KERNEL_VERSION,
             uptimeMs: Date.now() - this.startedAtMs,
-            kernelUrl: this.boundInfo?.baseUrl ?? `http://${this.config.host}:${this.config.port}`,
+            kernelUrl:
+              this.boundInfo?.baseUrl ?? `http://${formatHostForUrl(this.config.host)}:${this.config.port}`,
             partitions: this.partitions.paths,
             git: {
               initialized: gitSummary.initialized,
@@ -229,7 +328,7 @@ export class MorphStageKernelServer {
           return;
         }
         if (pathname === '/api/v1/git/status') {
-          this.sendJson(res, 200, this.git.getStatus());
+          this.sendJson(res, 200, await this.git.getStatus());
           return;
         }
       }
@@ -244,14 +343,14 @@ export class MorphStageKernelServer {
         if (pathname === '/api/v1/git/log' && method === 'GET') {
           const rawLimit = parsedUrl.searchParams.get('limit') ?? '20';
           const limit = Number.parseInt(rawLimit, 10) || 20;
-          this.sendJson(res, 200, { commits: this.git.getLog(limit) });
+          this.sendJson(res, 200, { commits: await this.git.getLog(limit) });
           return;
         }
 
         if (pathname === '/api/v1/git/commit' && method === 'POST') {
           const body = await this.readJsonBody(req);
           const message = typeof body.message === 'string' ? body.message : undefined;
-          const result = this.git.autoCommit(message);
+          const result = await this.git.autoCommit(message);
           if (result.committed) {
             this.wsHub.broadcast('git.updated', {
               action: 'commit',
@@ -266,7 +365,9 @@ export class MorphStageKernelServer {
         if (pathname === '/api/v1/git/rollback' && method === 'POST') {
           const body = await this.readJsonBody(req);
           const target = typeof body.target === 'string' ? body.target : undefined;
-          const result = this.git.rollback(target);
+          // Suppress fs.watch echo during rollback so clients receive exactly one stage.reload.
+          this.hotReload.suppressAutoReload(Math.max(400, this.config.hotReloadDebounceMs * 3));
+          const result = await this.git.rollback(target);
           this.wsHub.broadcast('git.updated', {
             action: 'rollback',
             previousCommit: result.previousCommit,
@@ -312,14 +413,30 @@ export class MorphStageKernelServer {
         statusCode,
         error: message,
       });
-      this.sendJson(res, statusCode, {
-        error: statusCode === 400 ? 'BAD_REQUEST' : statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INTERNAL_ERROR',
-        message: this.logger.getSanitizer().sanitizeString(message),
-      });
+      if (res.headersSent || res.writableEnded) {
+        if (!res.destroyed) {
+          res.destroy();
+        }
+        return;
+      }
+      const extraHeaders: Record<string, string> =
+        statusCode === 413 ? { Connection: 'close' } : {};
+      this.sendJson(
+        res,
+        statusCode,
+        {
+          error: statusCode === 400 ? 'BAD_REQUEST' : statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INTERNAL_ERROR',
+          message: this.logger.getSanitizer().sanitizeString(message),
+        },
+        extraHeaders
+      );
+      if (statusCode === 413 && !req.destroyed) {
+        req.resume();
+      }
     }
   }
 
-  private serveStageAsset(pathname: string, method: string, res: http.ServerResponse): void {
+  private async serveStageAsset(pathname: string, method: string, res: http.ServerResponse): Promise<void> {
     const resolved = this.stageAssets.resolve(pathname);
     if (resolved === 'FORBIDDEN') {
       this.logger.warn('stage', 'Blocked path traversal attempt', { pathname });
@@ -331,7 +448,7 @@ export class MorphStageKernelServer {
       return;
     }
 
-    const content = fs.readFileSync(resolved.filePath);
+    const content = await fs.promises.readFile(resolved.filePath);
     res.writeHead(200, {
       'Content-Type': resolved.contentType,
       'Content-Length': content.length,
@@ -354,13 +471,19 @@ export class MorphStageKernelServer {
     });
   }
 
-  private sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
+  private sendJson(
+    res: http.ServerResponse,
+    statusCode: number,
+    body: unknown,
+    extraHeaders: Record<string, string> = {}
+  ): void {
     const json = JSON.stringify(body);
     res.writeHead(statusCode, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(json, 'utf8'),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders,
     });
     res.end(json);
   }
@@ -395,6 +518,10 @@ export class MorphStageKernelServer {
     }
     return parsed as Record<string, unknown>;
   }
+}
+
+function formatHostForUrl(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
 class HttpInputError extends Error {

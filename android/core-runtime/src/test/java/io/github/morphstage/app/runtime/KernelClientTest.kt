@@ -72,6 +72,31 @@ class KernelClientTest {
         }
     }
 
+    @Test fun httpCallHasTotalDeadlineEvenWhenServerKeepsRespondingSlowly() {
+        TestHttpServer {
+            Thread.sleep(1_000)
+            TestHttpResponse(body = "{\"ok\":true}".toByteArray())
+        }.use { server ->
+            val client = KernelClient(
+                "http://127.0.0.1:${server.port}", token, httpClient, callTimeoutMs = 100,
+            )
+            val result = client.health(quiet = true)
+            assertFalse(result.success)
+            assertEquals(0, result.statusCode)
+        }
+    }
+
+    @Test fun oversizedHttpResponsesAreRejectedBeforeJsonParsing() {
+        TestHttpServer {
+            TestHttpResponse(body = ByteArray(2 * 1024 * 1024 + 1) { 'x'.code.toByte() })
+        }.use { server ->
+            val result = newClient(server.port).health(quiet = true)
+            assertFalse(result.success)
+            assertEquals(0, result.statusCode)
+            assertTrue(result.error!!.contains("size limit"))
+        }
+    }
+
     @Test fun gitEndpointsUseExpectedPathsAndBodies() {
         TestHttpServer { req ->
             when (req.path) {
@@ -203,5 +228,13 @@ class KernelClientTest {
         assertTrue(badToken is IllegalArgumentException)
         val badUrl = runCatching { KernelClient("http://192.168.1.5:18765", token) }.exceptionOrNull()
         assertTrue(badUrl is IllegalArgumentException)
+    }
+
+    @Test fun acceptsBracketedIpv6LoopbackAndRemoteWhenExplicitlyAllowed() {
+        // java.net.URI keeps the IPv6 brackets; the loopback gate must normalize them.
+        assertEquals("http://[::1]:18765/stage/", KernelClient("http://[::1]:18765", token).stageUrl())
+        // Non-loopback hosts stay rejected by default but can be enabled for L4 remote kernels.
+        val remote = KernelClient("http://192.168.1.5:18765", token, allowRemote = true)
+        assertEquals("http://192.168.1.5:18765/stage/", remote.stageUrl())
     }
 }

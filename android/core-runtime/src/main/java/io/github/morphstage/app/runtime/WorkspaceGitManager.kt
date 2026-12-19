@@ -1,7 +1,11 @@
 package io.github.morphstage.app.runtime
 
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 data class GitCommandResult(val exitCode: Int, val stdout: String, val stderr: String) {
     val ok: Boolean get() = exitCode == 0
@@ -36,8 +40,9 @@ class WorkspaceGitManager(
     private val timeoutSeconds: Long = 20,
 ) {
     private val workspace: File get() = partitions.workspace
+    private val gitLock = ReentrantLock()
 
-    fun ensureInitialized(): GitStatusSummary {
+    fun ensureInitialized(): GitStatusSummary = withGitLock {
         partitions.ensureAllDirectories()
         val gitDir = File(workspace, ".git")
         if (!gitDir.exists()) {
@@ -51,7 +56,7 @@ class WorkspaceGitManager(
         if (!ignore.exists()) {
             ignore.writeText(
                 "# MorphStage workspace ignore rules\n" +
-                    "data/\nhome/\n.env\n.env.*\n*.key\n*.pem\n*secret*\n*token*\nnode_modules/\n*.log\n"
+                    "data/\nhome/\n.env\n.env.*\n*.key\n*.pem\n*.secret\n*.token\nsecrets.*\nnode_modules/\n*.log\n"
             )
         }
         File(partitions.plugins, ".gitkeep").let { if (!it.exists()) it.writeText("") }
@@ -61,10 +66,10 @@ class WorkspaceGitManager(
             runGit(listOf("add", "-A", "--", "plugins", "shell", ".gitignore"))
             runGit(listOf("commit", "-m", "chore(workspace): initialize stage 0 managed workspace"))
         }
-        return status()
+        status()
     }
 
-    fun status(): GitStatusSummary {
+    fun status(): GitStatusSummary = withGitLock {
         val gitDir = File(workspace, ".git")
         if (!gitDir.exists()) return GitStatusSummary(false, "", null, true, emptyList())
         val branch = runGit(listOf("rev-parse", "--abbrev-ref", "HEAD")).stdout.trim().ifEmpty { "main" }
@@ -83,7 +88,7 @@ class WorkspaceGitManager(
         return GitStatusSummary(true, branch, head, !managedDirty, changed)
     }
 
-    fun log(limit: Int = 20): List<KernelCommitEntry> {
+    fun log(limit: Int = 20): List<KernelCommitEntry> = withGitLock {
         if (getHeadCommit() == null) return emptyList()
         val out = runGit(listOf("log", "-n", limit.coerceIn(1, 100).toString(), "--format=%H%x1f%h%x1f%s%x1f%aI")).stdout.trim()
         if (out.isEmpty()) return emptyList()
@@ -94,7 +99,7 @@ class WorkspaceGitManager(
     }
 
     /** Snapshot before a change. Stages only plugins/, shell/ and the workspace .gitignore. */
-    fun autoCommit(message: String? = null): GitCommitSummary {
+    fun autoCommit(message: String? = null): GitCommitSummary = withGitLock {
         ensureInitialized()
         val msg = message?.trim()?.takeIf { it.isNotEmpty() }?.take(200)
             ?: "chore(auto-backup): snapshot before workspace change (${System.currentTimeMillis()})"
@@ -115,7 +120,7 @@ class WorkspaceGitManager(
      * One-click rollback. Only paths under plugins/ and shell/ (and .gitignore) are reset
      * or cleaned. `/data/` and `/home/user/` are never passed to git and are checked afterwards.
      */
-    fun rollback(target: String? = null): GitRollbackSummary {
+    fun rollback(target: String? = null): GitRollbackSummary = withGitLock {
         ensureInitialized()
         val previous = getHeadCommit() ?: throw IllegalStateException("Cannot rollback: no commits")
         val resolved: String = if (target != null && target.isNotBlank()) {
@@ -149,7 +154,7 @@ class WorkspaceGitManager(
     }
 
     /** Verifies every index entry is inside the managed workspace roots. */
-    fun guardWorkspaceOnly() {
+    fun guardWorkspaceOnly(): Unit = withGitLock {
         val entries = runGit(listOf("ls-files", "-z")).stdout.split('\u0000').filter { it.isNotBlank() }
         for (entry in entries) verifyManagedPath(entry)
         for (entry in runGit(listOf("ls-files", "--others", "--exclude-standard", "-z")).stdout.split('\u0000').filter { it.isNotBlank() }) {
@@ -185,24 +190,99 @@ class WorkspaceGitManager(
     }
 
     fun runGit(args: List<String>): GitCommandResult {
+        return withGitLock { runGitLocked(args) }
+    }
+
+    private fun runGitLocked(args: List<String>): GitCommandResult {
         return try {
-            val command = listOf(gitBinary, "-c", "safe.directory=${workspace.absolutePath}") + args
+            val command = listOf(gitBinary, "-c", "core.quotepath=false", "-c", "safe.directory=${workspace.absolutePath}") + args
             val process = ProcessBuilder(command)
                 .directory(workspace)
                 .redirectErrorStream(false)
                 .apply { environment()["GIT_TERMINAL_PROMPT"] = "0" }
                 .start()
-            val out = process.inputStream.bufferedReader().readText()
-            val err = process.errorStream.bufferedReader().readText()
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            val stdout = BoundedCapture(MAX_CAPTURE_BYTES)
+            val stderr = BoundedCapture(MAX_CAPTURE_BYTES)
+            val stdoutThread = stdout.drainAsync(process.inputStream, "workspace-git-stdout")
+            val stderrThread = stderr.drainAsync(process.errorStream, "workspace-git-stderr")
+
+            var interrupted = false
+            val finished = try {
+                process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                interrupted = true
+                false
+            }
             if (!finished) {
                 process.destroyForcibly()
-                GitCommandResult(-1, out, "git timed out")
+                runCatching { process.waitFor(250, TimeUnit.MILLISECONDS) }
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+            }
+            if (!interrupted) {
+                stdoutThread.join(500)
+                stderrThread.join(500)
+                if (stdoutThread.isAlive) {
+                    runCatching { process.inputStream.close() }
+                    stdoutThread.join(100)
+                }
+                if (stderrThread.isAlive) {
+                    runCatching { process.errorStream.close() }
+                    stderrThread.join(100)
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+            if (!finished) {
+                GitCommandResult(-1, stdout.text(), "git timed out")
             } else {
-                GitCommandResult(process.exitValue(), out, err)
+                GitCommandResult(process.exitValue(), stdout.text(), stderr.text())
             }
         } catch (t: Throwable) {
             GitCommandResult(-1, "", t.message ?: t.javaClass.simpleName)
         }
+    }
+
+    private inline fun <T> withGitLock(action: () -> T): T {
+        var acquired = false
+        try {
+            acquired = gitLock.tryLock(timeoutSeconds.coerceAtLeast(0), TimeUnit.SECONDS)
+            if (!acquired) throw IllegalStateException("Git workspace is busy")
+            return action()
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("Interrupted while waiting for Git workspace", interrupted)
+        } finally {
+            if (acquired) gitLock.unlock()
+        }
+    }
+
+    private class BoundedCapture(private val maxBytes: Int) {
+        private val output = ByteArrayOutputStream()
+        @Volatile private var truncated = false
+
+        fun drainAsync(input: InputStream, threadName: String): Thread = Thread({
+            input.use { stream ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    val remaining = synchronized(output) {
+                        val left = maxBytes - output.size()
+                        if (left > 0) output.write(buffer, 0, minOf(count, left))
+                        left
+                    }
+                    if (count > remaining) truncated = true
+                }
+            }
+        }, threadName).apply { isDaemon = true; start() }
+
+        fun text(): String {
+            val captured = synchronized(output) { output.toString(StandardCharsets.UTF_8.name()) }
+            return if (truncated) "$captured\n[output truncated]" else captured
+        }
+    }
+
+    private companion object {
+        const val MAX_CAPTURE_BYTES = 1024 * 1024
     }
 }
