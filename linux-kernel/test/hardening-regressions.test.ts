@@ -275,7 +275,10 @@ describe('Stage 0 Hardening Regressions (P0/P1)', () => {
             `GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${ctx.token}\r\nConnection: keep-alive\r\n\r\n`
           );
         });
-        s.once('data', () => resolve(s));
+        s.once('data', () => {
+          s.resume();
+          resolve(s);
+        });
         s.on('error', reject);
       });
 
@@ -289,8 +292,8 @@ describe('Stage 0 Hardening Regressions (P0/P1)', () => {
     }
   });
 
-  it('[P1-8/P1-9] serializes concurrent Git ops, preserves design-tokens.css/Chinese paths, and ignores node_modules hot-reload', async () => {
-    const ctx = await startTestKernel({ enableHotReload: true, hotReloadDebounceMs: 40 });
+  it('[P1-8] serializes concurrent Git ops and preserves design-tokens.css & Chinese paths', async () => {
+    const ctx = await startTestKernel({ enableHotReload: false });
     try {
       const authHeaders = {
         Authorization: `Bearer ${ctx.token}`,
@@ -303,38 +306,66 @@ describe('Stage 0 Hardening Regressions (P0/P1)', () => {
       fs.writeFileSync(tokenCss, ':root { --accent: #38bdf8; }\n', 'utf8');
       fs.writeFileSync(cnPlugin, 'export const ok = true;\n', 'utf8');
 
-      // Concurrent status + commit requests must serialize cleanly without .git/index.lock errors
-      const [statusBefore, commitRes] = await Promise.all([
+      // Verify status deterministically before committing (design-tokens.css not ignored; Chinese filename unescaped)
+      const statusBefore = await fetch(`${ctx.info.baseUrl}/api/v1/git/status`, { headers: authHeaders });
+      assert.equal(statusBefore.status, 200);
+      const statusBeforeJson = (await statusBefore.json()) as { changedFiles: string[]; clean: boolean };
+      assert.equal(statusBeforeJson.clean, false);
+      assert.ok(
+        statusBeforeJson.changedFiles.some((line) => line.includes('design-tokens.css')),
+        `Expected design-tokens.css to be tracked, got: ${JSON.stringify(statusBeforeJson.changedFiles)}`
+      );
+      assert.ok(
+        statusBeforeJson.changedFiles.some((line) => line.includes('测试插件.js')),
+        `Expected unescaped Chinese filename in porcelain output, got: ${JSON.stringify(statusBeforeJson.changedFiles)}`
+      );
+
+      // Concurrent status + duplicate commit + log requests must serialize cleanly without .git/index.lock errors
+      const [concurrentStatus, commitRes1, commitRes2, concurrentLog] = await Promise.all([
         fetch(`${ctx.info.baseUrl}/api/v1/git/status`, { headers: authHeaders }),
         fetch(`${ctx.info.baseUrl}/api/v1/git/commit`, {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({ message: 'feat: add design-tokens & chinese plugin' }),
         }),
+        fetch(`${ctx.info.baseUrl}/api/v1/git/commit`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ message: 'feat: duplicate concurrent commit attempt' }),
+        }),
+        fetch(`${ctx.info.baseUrl}/api/v1/git/log?limit=5`, { headers: authHeaders }),
       ]);
-      assert.equal(statusBefore.status, 200);
-      const statusBeforeJson = (await statusBefore.json()) as { changedFiles: string[]; clean: boolean };
-      assert.equal(statusBeforeJson.clean, false);
-      assert.ok(
-        statusBeforeJson.changedFiles.some((line) => line.includes('测试插件.js')),
-        `Expected unescaped Chinese filename in porcelain output, got: ${JSON.stringify(statusBeforeJson.changedFiles)}`
-      );
+      assert.equal(concurrentStatus.status, 200);
+      assert.equal(commitRes1.status, 200);
+      assert.equal(commitRes2.status, 200);
+      assert.equal(concurrentLog.status, 200);
 
-      assert.equal(commitRes.status, 200);
-      const commitJson = (await commitRes.json()) as { committed: boolean };
-      assert.equal(commitJson.committed, true);
+      const commit1Json = (await commitRes1.json()) as { committed: boolean };
+      const commit2Json = (await commitRes2.json()) as { committed: boolean };
+      assert.equal(
+        Number(commit1Json.committed) + Number(commit2Json.committed),
+        1,
+        `Exactly one concurrent commit should succeed, got: ${JSON.stringify([commit1Json, commit2Json])}`
+      );
 
       // Modify tracked file and check leading-space porcelain format (" M shell/design-tokens.css")
       fs.writeFileSync(tokenCss, ':root { --accent: #ef4444; }\n', 'utf8');
       const dirtyRes = await fetch(`${ctx.info.baseUrl}/api/v1/git/status`, { headers: authHeaders });
+      assert.equal(dirtyRes.status, 200);
       const dirtyJson = (await dirtyRes.json()) as { clean: boolean; changedFiles: string[] };
       assert.equal(dirtyJson.clean, false);
       assert.ok(
         dirtyJson.changedFiles.some((line) => line === ' M shell/design-tokens.css'),
         `Expected preserved leading space in porcelain status, got: ${JSON.stringify(dirtyJson.changedFiles)}`
       );
+    } finally {
+      await ctx.cleanup();
+    }
+  });
 
-      // Connect WS and verify node_modules writes do NOT trigger stage.reload
+  it('[P1-9] ignores node_modules & temp files in hot-reload while still reloading real plugin changes', async () => {
+    const ctx = await startTestKernel({ enableHotReload: true, hotReloadDebounceMs: 40 });
+    try {
       const wsClient = await connectRawWebSocket(ctx.info.host, ctx.info.port, '/ws', {
         Authorization: `Bearer ${ctx.token}`,
       });
@@ -342,10 +373,23 @@ describe('Stage 0 Hardening Regressions (P0/P1)', () => {
       if (wsClient.upgraded) {
         try {
           await wsClient.nextMessage(); // kernel.ready
+
+          // Writes under node_modules and editor swap/temp files MUST NOT trigger stage.reload
           const nmDir = path.join(ctx.kernel.partitions.paths.plugins, 'node_modules', 'dummy');
           fs.mkdirSync(nmDir, { recursive: true });
           fs.writeFileSync(path.join(nmDir, 'index.js'), 'module.exports = 1;\n', 'utf8');
+          fs.writeFileSync(path.join(ctx.kernel.partitions.paths.plugins, '.draft.swp'), 'tmp\n', 'utf8');
           await assert.rejects(wsClient.nextMessage(200), /Timed out/);
+
+          // Genuine plugin file change afterwards MUST still trigger stage.reload
+          fs.writeFileSync(
+            path.join(ctx.kernel.partitions.paths.plugins, 'real-plugin.js'),
+            'export const active = true;\n',
+            'utf8'
+          );
+          const reloadEvt = await wsClient.nextMessage(3000);
+          assert.equal(reloadEvt.type, 'stage.reload');
+          assert.equal(reloadEvt.payload.reason, 'file-change');
         } finally {
           wsClient.close();
         }

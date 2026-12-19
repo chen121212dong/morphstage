@@ -196,13 +196,26 @@ export async function connectRawWebSocket(
               return Promise.resolve(existing);
             }
             return new Promise((resMsg, rejMsg) => {
-              const timer = setTimeout(() => {
+              const waiter = {
+                resolve: resMsg,
+                reject: rejMsg,
+                timer: null as unknown as NodeJS.Timeout,
+              };
+              waiter.timer = setTimeout(() => {
+                const idx = waiters.indexOf(waiter);
+                if (idx !== -1) {
+                  waiters.splice(idx, 1);
+                }
                 rejMsg(new Error(`Timed out waiting for WebSocket message after ${timeoutMs}ms`));
               }, timeoutMs);
-              waiters.push({ resolve: resMsg, reject: rejMsg, timer });
+              waiter.timer.unref();
+              waiters.push(waiter);
             });
           },
           close() {
+            for (const waiter of waiters.splice(0, waiters.length)) {
+              clearTimeout(waiter.timer);
+            }
             socket.destroy();
           },
         };
